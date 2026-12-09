@@ -24,15 +24,23 @@ from typing import (
 
 from xapi_db_load.constants import (
     COMPETENCY_COURSE_STATUS_WEIGHTS,
+    COMPETENCY_CRITERION_ATTEMPT_RATIO,
+    COMPETENCY_CRITERION_OVERRIDE_RATIO,
+    COMPETENCY_CRITERION_OVERRIDE_VALUES,
     COMPETENCY_FIRST_STATUS_MEDIAN_HOURS,
     COMPETENCY_MASTERY_MEDIAN_DAYS_RANGE,
     COMPETENCY_MASTERY_SIGMA,
+    COMPETENCY_RULE_PROFILE_PAYLOAD,
+    COMPETENCY_RULE_TYPE,
     COURSE_ID_SHORT_LENGTH,
     DEFAULT_FIRST_CATALOG_PATHWAY_ID,
     DEFAULT_FIRST_COMPETENCY_CRITERIA_GROUP_ID,
+    DEFAULT_FIRST_COMPETENCY_CRITERION_ID,
+    DEFAULT_FIRST_COMPETENCY_RULE_PROFILE_ID,
     DEFAULT_FIRST_OBJECT_TAG_ID,
     DEFAULT_FIRST_PATHWAY_ENROLLMENT_ID,
     DEFAULT_FIRST_STUDENT_COMPETENCY_COURSE_STATUS_ID,
+    DEFAULT_FIRST_STUDENT_COMPETENCY_CRITERION_STATUS_ID,
     DEFAULT_FIRST_STUDENT_COMPETENCY_STATUS_ID,
     DEFAULT_FIRST_TAG_ID,
     DEFAULT_FIRST_TAXONOMY_ID,
@@ -48,8 +56,11 @@ from xapi_db_load.constants import (
     MASTERY_STATUS_PARTIALLY_ATTEMPTED,
     MAX_COURSE_RUNS,
     MIN_COURSE_RUNS,
+    OVERRIDE_RULE_PROFILE_ID,
     PATHWAY_CATEGORIES,
     PATHWAY_UNENROLLED_RATIO,
+    RULE_SOURCE_OVERRIDE,
+    RULE_SOURCE_PROFILE,
     TAXONOMY_TYPE_COMPETENCY,
     TAXONOMY_TYPES,
 )
@@ -168,11 +179,29 @@ class StudentCompetencyCourseStatusRow(NamedTuple):
     """
     How one learner stands on one competency in one course: the course-level
     criteria group status, and when it was first set and last raised.
+
+    ``latest_activity`` is the last time the learner is active in the course:
+    the course end (clamped to the end of the run), or their enrollment if they
+    enrolled later. Statuses that aren't mastery times land by then.
     """
 
     course: RandomCourse
     tag_id: int
     actor: Actor
+    status_id: int
+    created: datetime.datetime
+    modified: datetime.datetime
+    latest_activity: datetime.datetime
+
+
+class StudentCompetencyCriterionStatusRow(NamedTuple):
+    """
+    How one learner stands on one criterion: its status, and when it was first
+    set and last raised.
+    """
+
+    actor: Actor
+    criterion: Dict
     status_id: int
     created: datetime.datetime
     modified: datetime.datetime
@@ -222,7 +251,16 @@ POSITIVE_ID_CONFIG_KEYS = (
     "first_student_competency_status_id",
     "first_student_competency_course_status_id",
     "first_competency_criteria_group_id",
+    "first_competency_criterion_id",
+    "first_competency_rule_profile_id",
+    "first_student_competency_criterion_status_id",
 )
+
+# A criterion assesses a subsection: only object tags on sequential blocks become criteria.
+SUBSECTION_BLOCK_MARKER = "+type@sequential+"
+
+# (tag_id, course_key) -> that competency's criteria in that course run
+CriteriaByCourseGroup = Dict[tuple[int, str], List[Dict]]
 
 
 class EventGenerator(Waiter):  # pylint: disable=abstract-method
@@ -250,6 +288,12 @@ class EventGenerator(Waiter):  # pylint: disable=abstract-method
         self.tags: List = []
         self.student_competency_statuses: List[Dict] = []
         self.student_competency_course_statuses: List[Dict] = []
+        self.competency_criteria: List[Dict] = []
+        self.student_competency_criterion_statuses: List[Dict] = []
+        # (tag_id, course_key) -> the fake course-level criteria group id
+        self.course_group_ids: Dict[tuple[int, str], int] = {}
+        # How many fake criteria group ids, course-level and leaf, are taken
+        self.num_criteria_groups = 0
         self.competency_mastery_median_days: Dict[int, float] = {}
         self.setup_complete = False
         self.start_date = config["start_date"]
@@ -491,11 +535,18 @@ class EventGenerator(Waiter):  # pylint: disable=abstract-method
           is recorded as PartiallyAttempted, as core's rollup does
         - parent competencies roll up (see ``roll_up_statuses``)
 
-        The course statuses are also written as they are, as course-level
-        criteria group statuses: see ``_add_student_competency_course_statuses``.
+        Each competency tagged on a subsection becomes a criterion of its course
+        group, as core allows it (see ``_add_competency_criteria``). The course
+        statuses are also written as course-level criteria group statuses (see
+        ``_add_student_competency_course_statuses``), after lowering those core
+        can't reach with a single criterion (see
+        ``match_single_criterion_groups``). Learners get criterion statuses
+        that agree with their course status (see ``draw_criterion_statuses``).
 
-        Rows match the ``event_sink.student_competency_status`` and
-        ``event_sink.student_competency_course_status`` tables written by the
+        Rows match the ``event_sink.student_competency_status``,
+        ``event_sink.student_competency_course_status``,
+        ``event_sink.competency_criterion`` and
+        ``event_sink.student_competency_criterion_status`` tables written by the
         platform-plugin-aspects sinks of the same names.
         """
         if not self.is_competency_load:
@@ -508,11 +559,64 @@ class EventGenerator(Waiter):  # pylint: disable=abstract-method
             for tag_id in tags_by_id
         }
 
-        course_statuses = self._draw_course_statuses()
+        criteria = self._add_competency_criteria(tags_by_id)
+        course_statuses = self.match_single_criterion_groups(
+            self._draw_course_statuses(), criteria
+        )
         statuses = self._fold_competency_statuses(course_statuses)
         self.roll_up_statuses(statuses, tags_by_id)
         self._add_student_competency_statuses(statuses, tags_by_id)
         self._add_student_competency_course_statuses(course_statuses, tags_by_id)
+        self._add_student_competency_criterion_statuses(course_statuses, criteria)
+
+    def _new_criteria_group_id(self) -> int:
+        """
+        Return the next fake criteria group id, counting up from
+        ``first_competency_criteria_group_id``.
+
+        Course-level and leaf groups share the one id sequence, as they share
+        openedx-core's CompetencyCriteriaGroup table. The groups exist only as ids.
+        """
+        first_id = self.config.get(
+            "first_competency_criteria_group_id",
+            DEFAULT_FIRST_COMPETENCY_CRITERIA_GROUP_ID,
+        )
+        self.num_criteria_groups += 1
+        return first_id + self.num_criteria_groups - 1
+
+    def _course_group_id(self, tag_id: int, course_key: str) -> int:
+        """
+        Return the fake course-level criteria group of a competency and course run,
+        taking a new id on first use, so its course statuses and the leaf groups
+        of its criteria agree on it.
+        """
+        key = (tag_id, course_key)
+        if key not in self.course_group_ids:
+            self.course_group_ids[key] = self._new_criteria_group_id()
+        return self.course_group_ids[key]
+
+    @staticmethod
+    def match_single_criterion_groups(
+        course_statuses: List[StudentCompetencyCourseStatusRow],
+        criteria: CriteriaByCourseGroup,
+    ) -> List[StudentCompetencyCourseStatusRow]:
+        """
+        Return the course statuses with each PartiallyAttempted status of a
+        single-criterion group lowered to AttemptedNotDemonstrated.
+
+        Under openedx-core's OR rollup, a group with one criterion is
+        PartiallyAttempted only while that criterion has no status, and then
+        the group has no status either. Its one attempted criterion makes it
+        AttemptedNotDemonstrated. The competency-level rows don't change, since
+        AttemptedNotDemonstrated is recorded there as PartiallyAttempted.
+        """
+        return [
+            o._replace(status_id=MASTERY_STATUS_ATTEMPTED_NOT_DEMONSTRATED)
+            if o.status_id == MASTERY_STATUS_PARTIALLY_ATTEMPTED
+            and len(criteria.get((o.tag_id, o.course.course_id), [])) == 1
+            else o
+            for o in course_statuses
+        ]
 
     def _draw_course_statuses(self) -> List[StudentCompetencyCourseStatusRow]:
         """
@@ -536,6 +640,7 @@ class EventGenerator(Waiter):  # pylint: disable=abstract-method
             learners = {e.actor.user_id: e for e in course.actors}
             for enrolled in learners.values():
                 enrolled_at = _as_utc_datetime(enrolled.enroll_datetime)
+                latest_activity = max(course_end, enrolled_at)
                 for tag_id in assessed_tag_ids:
                     drawn_status_id = random.choices(
                         drawn_status_ids, COMPETENCY_COURSE_STATUS_WEIGHTS
@@ -543,11 +648,17 @@ class EventGenerator(Waiter):  # pylint: disable=abstract-method
                     if drawn_status_id is None:
                         continue
                     status_id, created, modified = self._time_course_status(
-                        drawn_status_id, tag_id, enrolled_at, course_end, run_end
+                        drawn_status_id, tag_id, enrolled_at, latest_activity, run_end
                     )
                     course_statuses.append(
                         StudentCompetencyCourseStatusRow(
-                            course, tag_id, enrolled.actor, status_id, created, modified
+                            course,
+                            tag_id,
+                            enrolled.actor,
+                            status_id,
+                            created,
+                            modified,
+                            latest_activity,
                         )
                     )
         return course_statuses
@@ -557,25 +668,25 @@ class EventGenerator(Waiter):  # pylint: disable=abstract-method
         drawn_status_id: int,
         tag_id: int,
         enrolled_at: datetime.datetime,
-        course_end: datetime.datetime,
+        latest_activity: datetime.datetime,
         run_end: datetime.datetime,
     ) -> tuple[int, datetime.datetime, datetime.datetime]:
         """
         Return the final status, created and modified times of one drawn status.
 
         The first status lands an exponential delay after enrollment
-        (``COMPETENCY_FIRST_STATUS_MEDIAN_HOURS``), by the course end at the
-        latest. A Demonstrated draw is mastered a log-normal time around the
-        competency's difficulty later (``competency_mastery_median_days``), and
-        stays PartiallyAttempted when that falls after the end of the run.
+        (``COMPETENCY_FIRST_STATUS_MEDIAN_HOURS``), by ``latest_activity`` at the
+        latest (see ``StudentCompetencyCourseStatusRow``). A Demonstrated draw is
+        mastered a log-normal time around the competency's difficulty later
+        (``competency_mastery_median_days``), and stays PartiallyAttempted when
+        that falls after the end of the run.
         """
         # An exponential delay with median m has rate ln(2) / m.
         first_status_rate = math.log(2) / (COMPETENCY_FIRST_STATUS_MEDIAN_HOURS * 3600)
         first_status_delay = datetime.timedelta(
             seconds=random.expovariate(first_status_rate)
         )
-        latest_first_status = max(course_end, enrolled_at)
-        created = min(enrolled_at + first_status_delay, latest_first_status)
+        created = min(enrolled_at + first_status_delay, latest_activity)
 
         if drawn_status_id != MASTERY_STATUS_DEMONSTRATED:
             return drawn_status_id, created, created
@@ -646,29 +757,20 @@ class EventGenerator(Waiter):  # pylint: disable=abstract-method
         ``first_student_competency_course_status_id``.
 
         The fake criteria groups exist only as ids: one course group per
-        competency and course run, counting up from
-        ``first_competency_criteria_group_id``. The sink writes course-level
-        groups only, so root and leaf groups have no rows here either.
+        competency and course run (see ``_course_group_id``). The sink writes
+        course-level group statuses only, so root and leaf groups have no rows
+        here either.
         """
-        next_group_id = self.config.get(
-            "first_competency_criteria_group_id",
-            DEFAULT_FIRST_COMPETENCY_CRITERIA_GROUP_ID,
-        )
-        group_id_by_tag_and_course: Dict[tuple, int] = {}
         next_id = self.config.get(
             "first_student_competency_course_status_id",
             DEFAULT_FIRST_STUDENT_COMPETENCY_COURSE_STATUS_ID,
         )
         for o in sorted(course_statuses, key=lambda o: o.created):
-            group_key = (o.tag_id, o.course.course_id)
-            if group_key not in group_id_by_tag_and_course:
-                group_id_by_tag_and_course[group_key] = next_group_id
-                next_group_id += 1
             self.student_competency_course_statuses.append(
                 {
                     "id": next_id,
                     "actor_id": o.actor.id,
-                    "group_id": group_id_by_tag_and_course[group_key],
+                    "group_id": self._course_group_id(o.tag_id, o.course.course_id),
                     "tag_id": o.tag_id,
                     "taxonomy_id": tags_by_id[o.tag_id]["taxonomy_id"],
                     "course_key": o.course.course_id,
@@ -679,6 +781,196 @@ class EventGenerator(Waiter):  # pylint: disable=abstract-method
                 }
             )
             next_id += 1
+
+    def _add_competency_criteria(self, tags_by_id: Dict[int, Dict]) -> CriteriaByCourseGroup:
+        """
+        Make one criterion per competency tagged on a subsection, and return them
+        by competency and course run.
+
+        As in openedx-core, a criterion is an object tag on a subsection (a
+        sequential block), so a competency tagged twice on the same subsection
+        is one criterion. Core also refuses a criterion whose competency has a
+        taxonomy ancestor or descendant with a criterion in the same course, so
+        of such competencies only the first tagged gets criteria; the others
+        keep their course statuses, as a competency tagged only on other blocks
+        does. Each criterion sits under a leaf group of its own, below its course
+        group (see ``_course_group_id``), as core creates one leaf per criterion.
+        Ids count up from ``first_competency_criterion_id``.
+
+        Most criteria use the one fake rule profile
+        (``first_competency_rule_profile_id``) and its
+        ``COMPETENCY_RULE_PROFILE_PAYLOAD``; ``COMPETENCY_CRITERION_OVERRIDE_RATIO``
+        of them carry their own threshold instead, with rule_profile_id 0, as the
+        platform-plugin-aspects sink writes an override. The payload is JSON with
+        sorted keys, as the sink writes it.
+        """
+        next_id = self.config.get(
+            "first_competency_criterion_id", DEFAULT_FIRST_COMPETENCY_CRITERION_ID
+        )
+        rule_profile_id = self.config.get(
+            "first_competency_rule_profile_id",
+            DEFAULT_FIRST_COMPETENCY_RULE_PROFILE_ID,
+        )
+        ancestors = {tag_id: self._ancestor_tag_ids(tag_id, tags_by_id) for tag_id in tags_by_id}
+        criteria: CriteriaByCourseGroup = {}
+        for course in self.courses:
+            seen = set()
+            criterion_tag_ids: set[int] = set()
+            for object_tag in course.get_object_tags():
+                tag_id, object_id = object_tag["tag_id"], object_tag["object_id"]
+                if SUBSECTION_BLOCK_MARKER not in object_id or (tag_id, object_id) in seen:
+                    continue
+                if ancestors[tag_id] & criterion_tag_ids or any(
+                    tag_id in ancestors[other] for other in criterion_tag_ids
+                ):
+                    continue
+                seen.add((tag_id, object_id))
+                criterion_tag_ids.add(tag_id)
+                if random.random() < COMPETENCY_CRITERION_OVERRIDE_RATIO:
+                    rule_source = RULE_SOURCE_OVERRIDE
+                    criterion_rule_profile_id = OVERRIDE_RULE_PROFILE_ID
+                    payload = {
+                        **COMPETENCY_RULE_PROFILE_PAYLOAD,
+                        "value": random.choice(COMPETENCY_CRITERION_OVERRIDE_VALUES),
+                    }
+                else:
+                    rule_source = RULE_SOURCE_PROFILE
+                    criterion_rule_profile_id = rule_profile_id
+                    payload = COMPETENCY_RULE_PROFILE_PAYLOAD
+                # Core gets or creates the course group, then creates the leaf.
+                self._course_group_id(tag_id, course.course_id)
+                criterion = {
+                    "id": next_id,
+                    "uuid": str(uuid.uuid4()),
+                    "leaf_group_id": self._new_criteria_group_id(),
+                    "tag_id": tag_id,
+                    "taxonomy_id": tags_by_id[tag_id]["taxonomy_id"],
+                    "object_id": object_id,
+                    "course_key": course.course_id,
+                    "rule_source": rule_source,
+                    "rule_profile_id": criterion_rule_profile_id,
+                    "rule_type": COMPETENCY_RULE_TYPE,
+                    "rule_payload": json.dumps(payload, sort_keys=True),
+                    "archived": 0,
+                }
+                self.competency_criteria.append(criterion)
+                criteria.setdefault((tag_id, course.course_id), []).append(criterion)
+                next_id += 1
+        return criteria
+
+    def _add_student_competency_criterion_statuses(
+        self,
+        course_statuses: List[StudentCompetencyCourseStatusRow],
+        criteria: CriteriaByCourseGroup,
+    ) -> None:
+        """
+        Write each learner's criterion statuses, in ``created`` order, with ids
+        counting up from ``first_student_competency_criterion_status_id``.
+
+        Only course statuses whose competency has criteria in that course get
+        criterion statuses: a competency with no criteria there (see
+        ``_add_competency_criteria``) has a course status but no criterion
+        statuses.
+        """
+        drawn = [
+            criterion_status
+            for o in course_statuses
+            if (o.tag_id, o.course.course_id) in criteria
+            for criterion_status in self.draw_criterion_statuses(
+                o, criteria[(o.tag_id, o.course.course_id)]
+            )
+        ]
+
+        next_id = self.config.get(
+            "first_student_competency_criterion_status_id",
+            DEFAULT_FIRST_STUDENT_COMPETENCY_CRITERION_STATUS_ID,
+        )
+        for s in sorted(drawn, key=lambda s: s.created):
+            self.student_competency_criterion_statuses.append(
+                {
+                    "id": next_id,
+                    "actor_id": s.actor.id,
+                    "criterion_id": s.criterion["id"],
+                    "tag_id": s.criterion["tag_id"],
+                    "taxonomy_id": s.criterion["taxonomy_id"],
+                    "object_id": s.criterion["object_id"],
+                    "course_key": s.criterion["course_key"],
+                    "status_id": s.status_id,
+                    "status_name": MASTERY_STATUS_NAMES[s.status_id],
+                    "created": to_sink_datetime(s.created),
+                    "modified": to_sink_datetime(s.modified),
+                }
+            )
+            next_id += 1
+
+    @staticmethod
+    def draw_criterion_statuses(
+        course_status: StudentCompetencyCourseStatusRow,
+        criteria: List[Dict],
+    ) -> List[StudentCompetencyCriterionStatusRow]:
+        """
+        Return a learner's statuses on the criteria of one course group, so that
+        openedx-core's OR rollup (its default operator) gives the course status.
+        Criteria the learner has no status on get no row.
+
+        A criterion status is AttemptedNotDemonstrated (10) or Demonstrated (30)
+        and never lowered. It is set no earlier than the course status's
+        ``created``. Attempts land by its ``latest_activity``; a mastery lands
+        at the course status's ``modified``, which can be later, up to the end
+        of the run.
+
+        - Demonstrated: the first criterion attempted is raised to Demonstrated at
+          the course mastery time; each other one is attempted without mastery
+          (``COMPETENCY_CRITERION_ATTEMPT_RATIO``) or not at all
+        - AttemptedNotDemonstrated: every criterion, all judged in one write at
+          ``created``, the only way core's raise-only OR rollup reaches it
+        - PartiallyAttempted: the first criterion attempted without mastery at
+          ``created``, the last left without a status, and each other one
+          attempted (``COMPETENCY_CRITERION_ATTEMPT_RATIO``) or not. Needs at
+          least two criteria: see ``match_single_criterion_groups``
+        """
+        o = course_status
+        first, *others = random.sample(criteria, len(criteria))
+
+        def judged(
+            criterion: Dict, status_id: int, created: datetime.datetime, modified: datetime.datetime
+        ) -> StudentCompetencyCriterionStatusRow:
+            return StudentCompetencyCriterionStatusRow(
+                o.actor, criterion, status_id, created, modified
+            )
+
+        def maybe_attempted(rest: List[Dict]) -> List[StudentCompetencyCriterionStatusRow]:
+            rows = []
+            for c in rest:
+                if random.random() < COMPETENCY_CRITERION_ATTEMPT_RATIO:
+                    at = _random_datetime(o.created, o.latest_activity)
+                    rows.append(judged(c, MASTERY_STATUS_ATTEMPTED_NOT_DEMONSTRATED, at, at))
+            return rows
+
+        if o.status_id == MASTERY_STATUS_DEMONSTRATED:
+            return [
+                judged(first, MASTERY_STATUS_DEMONSTRATED, o.created, o.modified)
+            ] + maybe_attempted(others)
+        if o.status_id == MASTERY_STATUS_ATTEMPTED_NOT_DEMONSTRATED:
+            return [
+                judged(c, MASTERY_STATUS_ATTEMPTED_NOT_DEMONSTRATED, o.created, o.created)
+                for c in (first, *others)
+            ]
+        return [
+            judged(first, MASTERY_STATUS_ATTEMPTED_NOT_DEMONSTRATED, o.created, o.created)
+        ] + maybe_attempted(others[:-1])
+
+    @staticmethod
+    def _ancestor_tag_ids(tag_id: int, tags_by_id: Dict[int, Dict]) -> set[int]:
+        """
+        Return the ids of every taxonomy ancestor of a tag.
+        """
+        ancestor_ids = set()
+        parent_id = tags_by_id[tag_id]["parent_int_id"]
+        while parent_id is not None:
+            ancestor_ids.add(parent_id)
+            parent_id = tags_by_id[parent_id]["parent_int_id"]
+        return ancestor_ids
 
     @staticmethod
     def roll_up_statuses(statuses: StudentCompetencyStatusRows, tags_by_id: Dict[int, Dict]) -> None:

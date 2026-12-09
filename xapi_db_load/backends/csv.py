@@ -53,6 +53,8 @@ class AsyncCSVTasks(BaseBackendTasks):
             *self.competency_tasks(
                 WriteCSVStudentCompetencyStatuses,
                 WriteCSVStudentCompetencyCourseStatuses,
+                WriteCSVCompetencyCriteria,
+                WriteCSVStudentCompetencyCriterionStatuses,
             ),
             WriteCSVBlocks(self.config, self.logger, self.event_generator),
             WriteCSVObjectTags(self.config, self.logger, self.event_generator),
@@ -368,6 +370,87 @@ class WriteCSVStudentCompetencyCourseStatuses(XAPILakeCSVAsync):
                         s["group_id"],
                         s["tag_id"],
                         s["taxonomy_id"],
+                        s["course_key"],
+                        s["status_id"],
+                        s["status_name"],
+                        s["created"],
+                        s["modified"],
+                        dump_id,
+                        dump_time,
+                    )
+                )
+                self.update_completed_task_count(increment_by=1)
+
+
+class WriteCSVCompetencyCriteria(XAPILakeCSVAsync):
+    """Writes Competency Criterion data to a gzipped CSV file."""
+
+    task_name = "Write CSV Competency Criteria"
+    schema = "event_sink"
+    table = "competency_criterion"
+    filename = "competency_criteria.csv.gz"
+
+    async def _run_task(self):
+        """
+        Write out the data file, all under one dump.
+        """
+        async with self.get_csv_handle("competency_criteria") as csv_writer:
+            rows = self.event_generator.competency_criteria
+            self.update_total_task_count(len(rows))
+
+            dump_id = str(uuid.uuid4())
+            dump_time = datetime.now(UTC)
+
+            for s in rows:
+                csv_writer.writerow(
+                    (
+                        s["id"],
+                        s["uuid"],
+                        s["leaf_group_id"],
+                        s["tag_id"],
+                        s["taxonomy_id"],
+                        s["object_id"],
+                        s["course_key"],
+                        s["rule_source"],
+                        s["rule_profile_id"],
+                        s["rule_type"],
+                        s["rule_payload"],
+                        s["archived"],
+                        dump_id,
+                        dump_time,
+                    )
+                )
+                self.update_completed_task_count(increment_by=1)
+
+
+class WriteCSVStudentCompetencyCriterionStatuses(XAPILakeCSVAsync):
+    """Writes Student Competency Criterion Status data to a gzipped CSV file."""
+
+    task_name = "Write CSV Student Competency Criterion Statuses"
+    schema = "event_sink"
+    table = "student_competency_criterion_status"
+    filename = "student_competency_criterion_statuses.csv.gz"
+
+    async def _run_task(self):
+        """
+        Write out the data file, all under one dump.
+        """
+        async with self.get_csv_handle("student_competency_criterion_statuses") as csv_writer:
+            rows = self.event_generator.student_competency_criterion_statuses
+            self.update_total_task_count(len(rows))
+
+            dump_id = str(uuid.uuid4())
+            dump_time = datetime.now(UTC)
+
+            for s in rows:
+                csv_writer.writerow(
+                    (
+                        s["id"],
+                        s["actor_id"],
+                        s["criterion_id"],
+                        s["tag_id"],
+                        s["taxonomy_id"],
+                        s["object_id"],
                         s["course_key"],
                         s["status_id"],
                         s["status_name"],

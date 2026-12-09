@@ -83,7 +83,10 @@ taxonomy_export_id: fake export id
 # competency statuses into event_sink.student_competency_status (migration
 # 0043_event_sink_student_competency_status) and
 # event_sink.student_competency_course_status (migration
-# 0044_event_sink_student_competency_course_status). See README.
+# 0044_event_sink_student_competency_course_status), and competency criteria with
+# learner criterion statuses into event_sink.competency_criterion and
+# event_sink.student_competency_criterion_status (migration
+# 0047_event_sink_competency_criterion). See README.
 taxonomy_type: tags
 
 # First id of a competency load's competency-level statuses
@@ -91,10 +94,17 @@ taxonomy_type: tags
 first_student_competency_status_id: 100001
 
 # First ids of a competency load's course-level criteria group statuses
-# (event_sink.student_competency_course_status), and of the fake criteria groups
-# they point at.
+# (event_sink.student_competency_course_status), and of the fake criteria groups:
+# the course-level groups they point at, and the leaf groups criteria point at.
 first_student_competency_course_status_id: 100001
 first_competency_criteria_group_id: 100001
+
+# First ids of a competency load's criteria (event_sink.competency_criterion), of
+# the one fake rule profile most of them use, and of the learner criterion
+# statuses (event_sink.student_competency_criterion_status).
+first_competency_criterion_id: 100001
+first_competency_rule_profile_id: 100001
+first_student_competency_criterion_status_id: 100001
 
 # This replicates users updating their profiles several times, creating
 # more rows

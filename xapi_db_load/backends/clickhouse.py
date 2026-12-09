@@ -46,7 +46,10 @@ class AsyncClickHouseTasks(BaseBackendTasks):
             InsertCatalogPathways(self.config, self.logger, self.event_generator),
             InsertPathwayEnrollments(self.config, self.logger, self.event_generator),
             *self.competency_tasks(
-                InsertStudentCompetencyStatuses, InsertStudentCompetencyCourseStatuses
+                InsertStudentCompetencyStatuses,
+                InsertStudentCompetencyCourseStatuses,
+                InsertCompetencyCriteria,
+                InsertStudentCompetencyCriterionStatuses,
             ),
             InsertBlocks(self.config, self.logger, self.event_generator),
             InsertObjectTags(self.config, self.logger, self.event_generator),
@@ -455,6 +458,87 @@ class InsertStudentCompetencyCourseStatuses(XAPILakeClickhouseAsync):  # pylint:
                 for s in batch
             ]
             await self._insert_rows("student_competency_course_status", out_data)
+            self.update_completed_task_count(increment_by=len(batch))
+
+
+class InsertCompetencyCriteria(XAPILakeClickhouseAsync):  # pylint: disable=abstract-method
+    """Inserts Competency Criterion data to ClickHouse."""
+
+    task_name = "Insert Competency Criteria"
+
+    async def _run_task(self):
+        """
+        Insert the rows to ClickHouse, all under one dump, in batches.
+        """
+        rows = self.event_generator.competency_criteria
+        self.update_total_task_count(len(rows))
+
+        dump_id = str(uuid.uuid4())
+        dump_time = str(datetime.now(UTC))
+        batch_size = self.config["batch_size"]
+
+        for i in range(0, len(rows), batch_size):
+            batch = rows[i:i + batch_size]
+            out_data = [
+                (
+                    s["id"],
+                    s["uuid"],
+                    s["leaf_group_id"],
+                    s["tag_id"],
+                    s["taxonomy_id"],
+                    s["object_id"],
+                    s["course_key"],
+                    s["rule_source"],
+                    s["rule_profile_id"],
+                    s["rule_type"],
+                    s["rule_payload"],
+                    s["archived"],
+                    dump_id,
+                    dump_time,
+                )
+                for s in batch
+            ]
+            await self._insert_rows("competency_criterion", out_data)
+            self.update_completed_task_count(increment_by=len(batch))
+
+
+class InsertStudentCompetencyCriterionStatuses(XAPILakeClickhouseAsync):  # pylint: disable=abstract-method
+    """Inserts Student Competency Criterion Status data to ClickHouse."""
+
+    task_name = "Insert Student Competency Criterion Statuses"
+
+    async def _run_task(self):
+        """
+        Insert the rows to ClickHouse, all under one dump, in batches.
+        """
+        rows = self.event_generator.student_competency_criterion_statuses
+        self.update_total_task_count(len(rows))
+
+        dump_id = str(uuid.uuid4())
+        dump_time = str(datetime.now(UTC))
+        batch_size = self.config["batch_size"]
+
+        for i in range(0, len(rows), batch_size):
+            batch = rows[i:i + batch_size]
+            out_data = [
+                (
+                    s["id"],
+                    s["actor_id"],
+                    s["criterion_id"],
+                    s["tag_id"],
+                    s["taxonomy_id"],
+                    s["object_id"],
+                    s["course_key"],
+                    s["status_id"],
+                    s["status_name"],
+                    s["created"],
+                    s["modified"],
+                    dump_id,
+                    dump_time,
+                )
+                for s in batch
+            ]
+            await self._insert_rows("student_competency_criterion_status", out_data)
             self.update_completed_task_count(increment_by=len(batch))
 
 
