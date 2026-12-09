@@ -104,11 +104,16 @@ of xAPI statements) or loads that cover a period over 9 years between the
 configured `start_date` and `end_date`.
 
 A competency load (``taxonomy_type: competency``) also writes
-``student_competency_statuses.csv.gz`` and
-``student_competency_course_statuses.csv.gz``, in the column order of the
-``event_sink.student_competency_status`` and
-``event_sink.student_competency_course_status`` tables. A ``--load_db_only``
-run loads them only when the config is a competency load too.
+``student_competency_statuses.csv.gz``,
+``student_competency_course_statuses.csv.gz``,
+``competency_criteria.csv.gz`` and
+``student_competency_criterion_statuses.csv.gz``, in the column order of the
+``event_sink.student_competency_status``,
+``event_sink.student_competency_course_status``,
+``event_sink.competency_criterion`` and
+``event_sink.student_competency_criterion_status`` tables. A
+``--load_db_only`` run loads them only when the config is a competency load
+too.
 
 chdb
 ----
@@ -121,7 +126,8 @@ very large scale tests and should be able to generate several billions of rows
 of data across any length of time without error.
 
 A competency load (``taxonomy_type: competency``) also writes files under the
-``student_competency_status`` and ``student_competency_course_status``
+``student_competency_status``, ``student_competency_course_status``,
+``competency_criterion`` and ``student_competency_criterion_status``
 prefixes. As with csv, a ``--load_db_only`` run loads them only when the
 config is a competency load too.
 
@@ -143,6 +149,9 @@ missing table or a column count mismatch:
 - ``0046_course_enrollment_actor_id``: ``event_sink.course_enrollment``
   identified by ``actor_id``, without ``username`` and ``user_id`` (not
   needed with ``write_course_enrollments: false``).
+- ``0047_event_sink_competency_criterion``: ``event_sink.competency_criterion``
+  and ``event_sink.student_competency_criterion_status`` (competency loads
+  only).
 
 
 
@@ -408,17 +417,33 @@ test::
     # event_sink.student_competency_status (migration
     # 0043_event_sink_student_competency_status) and
     # event_sink.student_competency_course_status (migration
-    # 0044_event_sink_student_competency_course_status). A "tags" load leaves
-    # both tables alone, and the CSV backend writes no files for them.
+    # 0044_event_sink_student_competency_course_status), and competency criteria
+    # with learner criterion statuses, to event_sink.competency_criterion and
+    # event_sink.student_competency_criterion_status (migration
+    # 0047_event_sink_competency_criterion). A "tags" load leaves these tables
+    # alone, and the CSV backend writes no files for them.
     #
     # In a competency load, each learner enrolled in a course gets, per
-    # competency tagged on its blocks, one of: no status (about 20%),
+    # competency with criteria in it, one of: no status (about 20%),
     # AttemptedNotDemonstrated, PartiallyAttempted or Demonstrated. A
     # Demonstrated draw whose mastery time falls after end_date stays
     # PartiallyAttempted. Each competency gets its own difficulty, drawn anew on
     # every run, so time to mastery spreads from hours to weeks and two loads
     # with the same config differ. Parent competencies are raised from their
     # children the way openedx-core does.
+    #
+    # Each competency tagged on a subsection becomes a criterion, under a leaf
+    # group of its own below its course group, as in openedx-core. Subsections
+    # get 2 to 5 tags in a competency load, other blocks 0 to 2. As core
+    # requires, a competency gets no criteria in a course where a taxonomy
+    # ancestor or descendant already has them. A learner's criterion statuses
+    # agree with their course status under core's OR rollup, its default:
+    # Demonstrated when one criterion is, AttemptedNotDemonstrated when all
+    # are, PartiallyAttempted when some are attempted and at least one has no
+    # status. Core can't reach PartiallyAttempted with a single criterion, so
+    # such a course status is AttemptedNotDemonstrated instead. As in core,
+    # where course statuses only roll up from criteria, a competency with no
+    # criteria in a course has no statuses there.
     taxonomy_type: tags
 
     # The id given to the first fake Student Competency Status, kept above the
@@ -430,10 +455,22 @@ test::
     # event_sink.student_competency_course_status: one course-level criteria
     # group status per learner, competency and course in which the learner has
     # a status. These can be AttemptedNotDemonstrated, which core never stores
-    # per competency. The fake criteria groups they point at exist only as ids,
-    # one per competency and course. Kept above the real ids, as above.
+    # per competency. The fake criteria groups exist only as ids, one per
+    # competency and course, plus one leaf group per criterion, all from
+    # first_competency_criteria_group_id. Kept above the real ids, as above.
     first_student_competency_course_status_id: 100001
     first_competency_criteria_group_id: 100001
+
+    # The first ids of a competency load's criteria
+    # (event_sink.competency_criterion), of the one fake rule profile most of
+    # them use (Grade, at least 80%), and of the learner criterion statuses
+    # (event_sink.student_competency_criterion_status). About 20% of the
+    # criteria carry their own threshold instead (60, 70 or 90%), with
+    # rule_profile_id 0, as the platform-plugin-aspects sink writes an override.
+    # Kept above the real ids, as above.
+    first_competency_criterion_id: 100001
+    first_competency_rule_profile_id: 100001
+    first_student_competency_criterion_status_id: 100001
 
     # The number of learners to create, random subsets of these will be
     # "registered" for each course and have statements generated for them
