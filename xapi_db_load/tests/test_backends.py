@@ -301,6 +301,20 @@ def test_csv_backend_competency_load(tmp_path):
         # status_name, created, modified, dump_id, time_last_dumped
         assert {len(row) for row in group_statuses} == {12}
 
+        criteria = _read_csv(test_config, "competency_criteria")
+        criterion_statuses = _read_csv(test_config, "student_competency_criterion_statuses")
+        assert criteria
+        assert criterion_statuses
+        # id, uuid, leaf_group_id, tag_id, taxonomy_id, object_id, course_key,
+        # rule_source, rule_profile_id, rule_type, rule_payload, archived,
+        # dump_id, time_last_dumped
+        assert {len(row) for row in criteria} == {14}
+        assert {json.loads(row[10])["op"] for row in criteria} == {"gte"}
+        # id, actor_id, criterion_id, tag_id, taxonomy_id, object_id, course_key,
+        # status_id, status_name, created, modified, dump_id, time_last_dumped
+        assert {len(row) for row in criterion_statuses} == {13}
+        assert {row[2] for row in criterion_statuses} <= {row[0] for row in criteria}
+
 
 def test_csv_backend_tags_load(tmp_path):
     """A default load marks the taxonomy "tags" and writes no competency statuses."""
@@ -312,7 +326,12 @@ def test_csv_backend_tags_load(tmp_path):
         assert {row[-1] for row in _read_csv(test_config, "taxonomies")} == {"tags"}
         # No files, so a load into an install without the competency tables
         # never tries them.
-        for prefix in ("student_competency_statuses", "student_competency_course_statuses"):
+        for prefix in (
+            "student_competency_statuses",
+            "student_competency_course_statuses",
+            "competency_criteria",
+            "student_competency_criterion_statuses",
+        ):
             assert not os.path.exists(
                 os.path.join(test_config["log_dir"], f"{prefix}.csv.gz")
             )
@@ -336,6 +355,10 @@ def test_clickhouse_backend_competency_load(mock_clickhouse_connect, tmp_path):
     inserts = {c.args[0]: c.args[1] for c in client.insert.call_args_list}
     assert inserts["student_competency_status"]
     assert inserts["student_competency_course_status"]
+    assert inserts["competency_criterion"]
+    assert inserts["student_competency_criterion_status"]
+    assert {len(row) for row in inserts["competency_criterion"]} == {14}
+    assert {len(row) for row in inserts["student_competency_criterion_status"]} == {13}
     assert {row[-1] for row in inserts["taxonomy"]} == {"competency"}
 
 
@@ -361,6 +384,8 @@ def test_chdb_backend_competency_load(_mock_boto, mock_chdb, _mock_ch, tmp_path)
     sql = " ".join(str(c.args[0]) for c in mock_chdb.query.call_args_list)
     assert "student_competency_status" in sql
     assert "student_competency_course_status" in sql
+    assert "competency_criterion" in sql
+    assert "student_competency_criterion_status" in sql
     assert "'competency'" in sql
 
 

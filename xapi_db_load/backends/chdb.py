@@ -88,6 +88,8 @@ class AsyncCHDBTasks(BaseBackendTasks):
             *self.competency_tasks(
                 WriteStudentCompetencyStatuses,
                 WriteStudentCompetencyCourseStatuses,
+                WriteCompetencyCriteria,
+                WriteStudentCompetencyCriterionStatuses,
                 db_loader=self.db_loader,
             ),
             WriteBlocks(
@@ -794,6 +796,128 @@ class WriteStudentCompetencyCourseStatuses(XAPILakeCHDBAsync):  # pylint: disabl
             await self._write_list_sql_retry(
                 out_data, "student_competency_course_status"
             )
+
+
+class WriteCompetencyCriteria(XAPILakeCHDBAsync):  # pylint: disable=abstract-method
+    """
+    Write the competency criteria to S3 using CHDB, all under one dump.
+    """
+
+    task_name = "Insert Competency Criteria"
+    schema = "event_sink"
+    table = "competency_criterion"
+    s3_load_prefix = "competency_criterion"
+    table_definition = """
+    `id` Int64,
+    `uuid` UUID,
+    `leaf_group_id` Int64,
+    `tag_id` Int64,
+    `taxonomy_id` Int64,
+    `object_id` String,
+    `course_key` String,
+    `rule_source` String,
+    `rule_profile_id` Int64,
+    `rule_type` String,
+    `rule_payload` String,
+    `archived` UInt8,
+    `dump_id` UUID,
+    `time_last_dumped` String
+    """
+
+    async def _run_task(self):
+        """
+        Insert the rows into the event sink db.
+        """
+        rows = self.event_generator.competency_criteria
+        self.update_total_task_count(len(rows))
+
+        dump_id = str(uuid.uuid4())
+        dump_time = datetime.now(UTC)
+        out_data = []
+
+        for s in rows:
+            out_data.append(
+                f"""(
+                {s["id"]},
+                '{s["uuid"]}',
+                {s["leaf_group_id"]},
+                {s["tag_id"]},
+                {s["taxonomy_id"]},
+                '{s["object_id"]}',
+                '{s["course_key"]}',
+                '{s["rule_source"]}',
+                {s["rule_profile_id"]},
+                '{s["rule_type"]}',
+                '{s["rule_payload"]}',
+                {s["archived"]},
+                '{dump_id}',
+                '{dump_time}'
+            )"""
+            )
+            self.update_completed_task_count(increment_by=1)
+
+        if out_data:
+            await self._write_list_sql_retry(out_data, "competency_criterion")
+
+
+class WriteStudentCompetencyCriterionStatuses(XAPILakeCHDBAsync):  # pylint: disable=abstract-method
+    """
+    Write the learners' criterion statuses to S3 using CHDB, all under one dump.
+    """
+
+    task_name = "Insert Student Competency Criterion Statuses"
+    schema = "event_sink"
+    table = "student_competency_criterion_status"
+    s3_load_prefix = "student_competency_criterion_status"
+    table_definition = """
+    `id` Int64,
+    `actor_id` String,
+    `criterion_id` Int64,
+    `tag_id` Int64,
+    `taxonomy_id` Int64,
+    `object_id` String,
+    `course_key` String,
+    `status_id` UInt8,
+    `status_name` String,
+    `created` String,
+    `modified` String,
+    `dump_id` UUID,
+    `time_last_dumped` String
+    """
+
+    async def _run_task(self):
+        """
+        Insert the rows into the event sink db.
+        """
+        rows = self.event_generator.student_competency_criterion_statuses
+        self.update_total_task_count(len(rows))
+
+        dump_id = str(uuid.uuid4())
+        dump_time = datetime.now(UTC)
+        out_data = []
+
+        for s in rows:
+            out_data.append(
+                f"""(
+                {s["id"]},
+                '{s["actor_id"]}',
+                {s["criterion_id"]},
+                {s["tag_id"]},
+                {s["taxonomy_id"]},
+                '{s["object_id"]}',
+                '{s["course_key"]}',
+                {s["status_id"]},
+                '{s["status_name"]}',
+                '{s["created"]}',
+                '{s["modified"]}',
+                '{dump_id}',
+                '{dump_time}'
+            )"""
+            )
+            self.update_completed_task_count(increment_by=1)
+
+        if out_data:
+            await self._write_list_sql_retry(out_data, "student_competency_criterion_status")
 
 
 class WriteBlocks(XAPILakeCHDBAsync):  # pylint: disable=abstract-method

@@ -4,17 +4,25 @@ Validation tests for ``EventGenerator._validate_config`` and basic setup.
 
 import asyncio
 import datetime
+import json
 import logging
 import re
 import statistics
+from types import SimpleNamespace
 
 import pytest
 
 from xapi_db_load.constants import (
+    COMPETENCY_CRITERION_OVERRIDE_VALUES,
     COMPETENCY_MASTERY_MEDIAN_DAYS_RANGE,
+    COMPETENCY_RULE_PROFILE_PAYLOAD,
     DEFAULT_FIRST_CATALOG_PATHWAY_ID,
+    DEFAULT_FIRST_COMPETENCY_CRITERIA_GROUP_ID,
+    DEFAULT_FIRST_COMPETENCY_CRITERION_ID,
+    DEFAULT_FIRST_COMPETENCY_RULE_PROFILE_ID,
     DEFAULT_FIRST_PATHWAY_ENROLLMENT_ID,
     DEFAULT_FIRST_STUDENT_COMPETENCY_COURSE_STATUS_ID,
+    DEFAULT_FIRST_STUDENT_COMPETENCY_CRITERION_STATUS_ID,
     DEFAULT_FIRST_STUDENT_COMPETENCY_STATUS_ID,
     DEFAULT_NUM_CATALOG_PATHWAYS,
     DEFAULT_NUM_ENROLLMENTS_PER_PATHWAY,
@@ -22,7 +30,9 @@ from xapi_db_load.constants import (
 )
 from xapi_db_load.course_configs import Actor
 from xapi_db_load.generate_load_async import (
+    SUBSECTION_BLOCK_MARKER,
     EventGenerator,
+    StudentCompetencyCourseStatusRow,
     StudentCompetencyStatusRow,
     _as_utc_datetime,
     to_sink_datetime,
@@ -441,6 +451,8 @@ def test_no_competency_statuses_without_a_competency_taxonomy():
     assert gen.taxonomy_type == "tags"
     assert not gen.student_competency_statuses
     assert not gen.student_competency_course_statuses
+    assert not gen.competency_criteria
+    assert not gen.student_competency_criterion_statuses
 
 
 def test_taxonomy_type_defaults_to_tags():
@@ -737,3 +749,245 @@ def test_object_tags_drop_the_fixture_id():
         for object_tag in course.get_object_tags():
             assert "id" not in object_tag
             assert "object_tag_id" in object_tag
+
+
+def _or_rollup(statuses):
+    """openedx-core's OR combine of a group's children, None for a child with no status."""
+    if all(s is None for s in statuses):
+        return None
+    if 30 in statuses:
+        return 30
+    if all(s == 10 for s in statuses):
+        return 10
+    return 20
+
+
+def _ancestors(tag_id, tags_by_id):
+    """The ids of a tag's taxonomy ancestors."""
+    ancestors = set()
+    parent_id = tags_by_id[tag_id]["parent_int_id"]
+    while parent_id is not None:
+        ancestors.add(parent_id)
+        parent_id = tags_by_id[parent_id]["parent_int_id"]
+    return ancestors
+
+
+def test_criteria_are_competencies_tagged_on_subsections():
+    """
+    One criterion per competency tagged on a subsection, unless a taxonomy
+    relative already has criteria in that course, ids from the default first
+    id, each under a leaf group of its own, with the profile's rule or an
+    override's, written as the sink writes them.
+    """
+    gen = _competency_generator()
+    criteria = gen.competency_criteria
+    tags_by_id = {t["tag_id"]: t for t in gen.tags}
+
+    assert criteria
+    assert [c["id"] for c in criteria] == list(
+        range(
+            DEFAULT_FIRST_COMPETENCY_CRITERION_ID,
+            DEFAULT_FIRST_COMPETENCY_CRITERION_ID + len(criteria),
+        )
+    )
+    assert len({(c["tag_id"], c["object_id"]) for c in criteria}) == len(criteria)
+
+    criterion_tags_by_course: dict = {}
+    for c in criteria:
+        criterion_tags_by_course.setdefault(c["course_key"], set()).add(c["tag_id"])
+    for course in gen.courses:
+        criterion_tags = criterion_tags_by_course.get(course.course_id, set())
+        # Core's containment rule: no ancestor and descendant both with criteria.
+        for tag_id in criterion_tags:
+            assert not _ancestors(tag_id, tags_by_id) & criterion_tags
+        # Every subsection tag is a criterion, unless a relative holds the course.
+        for o in course.get_object_tags():
+            if SUBSECTION_BLOCK_MARKER not in o["object_id"]:
+                continue
+            if o["tag_id"] in criterion_tags:
+                assert any(
+                    c["tag_id"] == o["tag_id"] and c["object_id"] == o["object_id"]
+                    for c in criteria
+                )
+            else:
+                assert any(
+                    o["tag_id"] in _ancestors(t, tags_by_id)
+                    or t in _ancestors(o["tag_id"], tags_by_id)
+                    for t in criterion_tags
+                )
+
+    # Course groups and the criteria's leaf groups share one id sequence, and
+    # no criterion points at a course group.
+    course_groups = {
+        (r["tag_id"], r["course_key"]): r["group_id"]
+        for r in gen.student_competency_course_statuses
+    }
+    for key, group_id in course_groups.items():
+        assert gen.course_group_ids[key] == group_id
+    leaf_ids = [c["leaf_group_id"] for c in criteria]
+    course_group_ids = set(gen.course_group_ids.values())
+    assert len(set(leaf_ids)) == len(leaf_ids)
+    assert not set(leaf_ids) & course_group_ids
+    assert sorted(set(leaf_ids) | course_group_ids) == list(
+        range(
+            DEFAULT_FIRST_COMPETENCY_CRITERIA_GROUP_ID,
+            DEFAULT_FIRST_COMPETENCY_CRITERIA_GROUP_ID + gen.num_criteria_groups,
+        )
+    )
+    # Every criterion's course group exists.
+    for c in criteria:
+        assert (c["tag_id"], c["course_key"]) in gen.course_group_ids
+
+    assert {c["rule_source"] for c in criteria} <= {"profile", "override"}
+    for c in criteria:
+        payload = json.loads(c["rule_payload"])
+        assert c["rule_payload"] == json.dumps(payload, sort_keys=True)
+        assert c["rule_type"] == "Grade"
+        assert c["archived"] == 0
+        if c["rule_source"] == "profile":
+            assert c["rule_profile_id"] == DEFAULT_FIRST_COMPETENCY_RULE_PROFILE_ID
+            assert payload == COMPETENCY_RULE_PROFILE_PAYLOAD
+        else:
+            assert c["rule_profile_id"] == 0
+            assert payload["value"] in COMPETENCY_CRITERION_OVERRIDE_VALUES
+
+
+def test_criterion_statuses_roll_up_to_the_course_status():
+    """
+    A learner's criterion statuses give their course status through core's OR
+    rollup, and start when it does.
+    """
+    gen = _competency_generator()
+    criteria_by_group: dict = {}
+    for c in gen.competency_criteria:
+        criteria_by_group.setdefault((c["tag_id"], c["course_key"]), []).append(c["id"])
+    by_learner: dict = {}
+    for s in gen.student_competency_criterion_statuses:
+        by_learner.setdefault((s["actor_id"], s["tag_id"], s["course_key"]), {})[
+            s["criterion_id"]
+        ] = s
+
+    rows = gen.student_competency_criterion_statuses
+    assert rows
+    assert {s["status_id"] for s in rows} == {10, 30}
+    assert [s["id"] for s in rows] == list(
+        range(
+            DEFAULT_FIRST_STUDENT_COMPETENCY_CRITERION_STATUS_ID,
+            DEFAULT_FIRST_STUDENT_COMPETENCY_CRITERION_STATUS_ID + len(rows),
+        )
+    )
+    assert len({(s["actor_id"], s["criterion_id"]) for s in rows}) == len(rows)
+
+    checked = 0
+    for course_status in gen.student_competency_course_statuses:
+        key = (course_status["actor_id"], course_status["tag_id"], course_status["course_key"])
+        group_criteria = criteria_by_group.get(key[1:])
+        learner = by_learner.pop(key, {})
+        if not group_criteria:
+            assert not learner
+            continue
+        statuses = [learner[c]["status_id"] if c in learner else None for c in group_criteria]
+        assert _or_rollup(statuses) == course_status["status_id"]
+        # No criterion status before the course status, and a Demonstrated course
+        # status was reached when its criterion was.
+        assert min(s["created"] for s in learner.values()) == course_status["created"]
+        if course_status["status_id"] == 30:
+            assert course_status["modified"] in {
+                s["modified"] for s in learner.values() if s["status_id"] == 30
+            }
+        checked += 1
+
+    assert checked
+    # Every criterion status belongs to a course status.
+    assert not by_learner
+
+
+def _course_status_row(status_id, num_hours_to_mastery=0):
+    """A course status for the criterion draw tests, its window a fixed 10 days."""
+    created = datetime.datetime(2025, 1, 1, tzinfo=datetime.UTC)
+    return StudentCompetencyCourseStatusRow(
+        course=SimpleNamespace(course_id="course-v1:org+course+run"),
+        tag_id=1,
+        actor=Actor(1),
+        status_id=status_id,
+        created=created,
+        modified=created + datetime.timedelta(hours=num_hours_to_mastery),
+        latest_activity=created + datetime.timedelta(days=10),
+    )
+
+
+@pytest.mark.parametrize(
+    "status_id,num_criteria",
+    # PartiallyAttempted needs two criteria: see test_single_criterion_groups_lose_partial.
+    [(10, 1), (10, 3), (20, 2), (20, 3), (20, 5), (30, 1), (30, 2), (30, 5)],
+)
+def test_drawn_criterion_statuses_roll_up(status_id, num_criteria):
+    """
+    Over one or several criteria, every course status is reached through core's
+    OR rollup, attempts land inside the course status window, and a mastery
+    lands at the course status's mastery time, even past the window.
+    """
+    course_status = _course_status_row(status_id, num_hours_to_mastery=24 * 30)
+    criteria = [{"id": i} for i in range(num_criteria)]
+    num_rows = set()
+
+    for _ in range(200):
+        drawn = EventGenerator.draw_criterion_statuses(course_status, criteria)
+        by_id = {s.criterion["id"]: s for s in drawn}
+        assert len(by_id) == len(drawn)
+        statuses = [by_id[c["id"]].status_id if c["id"] in by_id else None for c in criteria]
+        assert _or_rollup(statuses) == status_id
+        assert min(s.created for s in drawn) == course_status.created
+        for s in drawn:
+            assert s.actor == course_status.actor
+            if s.status_id == 30:
+                assert (s.created, s.modified) == (course_status.created, course_status.modified)
+            else:
+                assert s.created == s.modified
+                assert course_status.created <= s.created <= course_status.latest_activity
+        num_rows.add(len(drawn))
+
+    # Each criterion the course status doesn't settle is attempted or not on
+    # its own, so every count from none of them to all of them shows up.
+    settled, unsettled = {
+        10: (num_criteria, 0),
+        20: (1, num_criteria - 2),
+        30: (1, num_criteria - 1),
+    }[status_id]
+    assert num_rows == set(range(settled, settled + unsettled + 1))
+
+
+def test_single_criterion_groups_lose_partial():
+    """
+    A PartiallyAttempted course status over a single criterion, which core
+    can't reach, becomes AttemptedNotDemonstrated; one over no criteria or over
+    several stays, and so do the other statuses.
+    """
+    course_key = "course-v1:org+course+run"
+    one = {(1, course_key): [{"id": 1}]}
+    two = {(1, course_key): [{"id": 1}, {"id": 2}]}
+
+    def matched(status_id, criteria):
+        rows = [_course_status_row(status_id)]
+        return EventGenerator.match_single_criterion_groups(rows, criteria)[0].status_id
+
+    assert matched(20, one) == 10
+    assert matched(20, two) == 20
+    assert matched(20, {}) == 20
+    assert matched(10, one) == 10
+    assert matched(30, one) == 30
+
+
+def test_first_criterion_profile_and_status_ids():
+    """The first_* ids move the fake criterion, rule profile and criterion status ids."""
+    gen = _competency_generator(
+        first_competency_criterion_id=300,
+        first_competency_rule_profile_id=40,
+        first_student_competency_criterion_status_id=5000,
+    )
+
+    assert gen.competency_criteria[0]["id"] == 300
+    assert {
+        c["rule_profile_id"] for c in gen.competency_criteria if c["rule_source"] == "profile"
+    } == {40}
+    assert gen.student_competency_criterion_statuses[0]["id"] == 5000

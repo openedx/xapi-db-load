@@ -87,6 +87,13 @@ DEFAULT_FIRST_STUDENT_COMPETENCY_STATUS_ID = 100001
 DEFAULT_FIRST_STUDENT_COMPETENCY_COURSE_STATUS_ID = 100001
 DEFAULT_FIRST_COMPETENCY_CRITERIA_GROUP_ID = 100001
 
+# Defaults of ``first_competency_criterion_id``,
+# ``first_competency_rule_profile_id`` and
+# ``first_student_competency_criterion_status_id``, kept above the real ids too.
+DEFAULT_FIRST_COMPETENCY_CRITERION_ID = 100001
+DEFAULT_FIRST_COMPETENCY_RULE_PROFILE_ID = 100001
+DEFAULT_FIRST_STUDENT_COMPETENCY_CRITERION_STATUS_ID = 100001
+
 # openedx-core mastery status ids and the names the sinks write next to them.
 # Core never stores AttemptedNotDemonstrated at the competency level, only on
 # criteria groups, and "not started" is no row at all. The ids rank the statuses:
@@ -118,6 +125,27 @@ COMPETENCY_FIRST_STATUS_MEDIAN_HOURS = 12.0
 # around that median with this sigma.
 COMPETENCY_MASTERY_MEDIAN_DAYS_RANGE = (0.15, 30.0)
 COMPETENCY_MASTERY_SIGMA = 0.6
+
+# The mastery rule of the fake criteria, in the shape openedx-core stores
+# (``{"op", "scale", "value"}``, value a fraction): every criterion uses the one
+# fake rule profile's rule, except this share, which carries its own override
+# value drawn from COMPETENCY_CRITERION_OVERRIDE_VALUES.
+COMPETENCY_RULE_TYPE = "Grade"
+COMPETENCY_RULE_PROFILE_PAYLOAD = {"op": "gte", "scale": "percent", "value": 0.8}
+COMPETENCY_CRITERION_OVERRIDE_RATIO = 0.2
+COMPETENCY_CRITERION_OVERRIDE_VALUES = (0.6, 0.7, 0.9)
+
+# The chance a learner attempted each criterion of a course group that the
+# course status does not settle: every criterion but the mastered one of a
+# Demonstrated group, and every criterion but the first and the one left
+# without a status of a PartiallyAttempted group.
+COMPETENCY_CRITERION_ATTEMPT_RATIO = 0.5
+
+# Rule sources the platform-plugin-aspects criterion sink writes, and the
+# rule_profile_id it writes for an override (CSV can't carry a NULL).
+RULE_SOURCE_PROFILE = "profile"
+RULE_SOURCE_OVERRIDE = "override"
+OVERRIDE_RULE_PROFILE_ID = 0
 
 # Range of "course runs" generated per logical course (inclusive of low,
 # exclusive of high — passed straight to ``random.randrange``).
