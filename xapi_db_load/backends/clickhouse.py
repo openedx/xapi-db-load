@@ -10,6 +10,7 @@ from datetime import (
     UTC,
     datetime,
 )
+from itertools import batched
 from logging import Logger
 from typing import (
     Any,
@@ -45,6 +46,7 @@ class AsyncClickHouseTasks(BaseBackendTasks):
             InsertCourses(self.config, self.logger, self.event_generator),
             InsertCatalogPathways(self.config, self.logger, self.event_generator),
             InsertPathwayEnrollments(self.config, self.logger, self.event_generator),
+            *self.course_enrollment_tasks(InsertCourseEnrollments),
             *self.competency_tasks(
                 InsertStudentCompetencyStatuses, InsertStudentCompetencyCourseStatuses
             ),
@@ -379,6 +381,41 @@ class InsertPathwayEnrollments(XAPILakeClickhouseAsync):  # pylint: disable=abst
                 for e in batch
             ]
             await self._insert_rows("pathway_enrollment", out_data)
+            self.update_completed_task_count(increment_by=len(batch))
+
+
+class InsertCourseEnrollments(XAPILakeClickhouseAsync):  # pylint: disable=abstract-method
+    """Inserts course enrollment data to ClickHouse."""
+
+    task_name = "Insert Course Enrollments"
+
+    async def _run_task(self):
+        """
+        Insert the course enrollments to ClickHouse, all under one dump, in batches.
+        """
+        self.update_total_task_count(self.event_generator.get_course_enrollment_count())
+
+        dump_id = str(uuid.uuid4())
+        # time_last_dumped is a DateTime64 column, which takes a datetime.
+        dump_time = datetime.now(UTC)
+
+        for batch in batched(
+            self.event_generator.get_course_enrollments(), self.config["batch_size"]
+        ):
+            out_data = [
+                (
+                    e["id"],
+                    e["course_key"],
+                    e["created"],
+                    e["is_active"],
+                    e["mode"],
+                    dump_id,
+                    dump_time,
+                    e["actor_id"],
+                )
+                for e in batch
+            ]
+            await self._insert_rows("course_enrollment", out_data)
             self.update_completed_task_count(increment_by=len(batch))
 
 

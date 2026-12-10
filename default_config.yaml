@@ -62,6 +62,13 @@ first_catalog_pathway_id: 100001
 num_enrollments_per_pathway: 5
 first_pathway_enrollment_id: 100001
 
+# One course enrollment per learner and course run (event_sink.course_enrollment),
+# identified by actor_id. The table needs the tutor-contrib-aspects migration
+# 0046_course_enrollment_actor_id; set write_course_enrollments to false on older
+# Aspects installs.
+write_course_enrollments: true
+first_course_enrollment_id: 100001
+
 # Fake organizations are named <org_prefix>0, <org_prefix>1... Letters and
 # digits only. A different prefix keeps a load apart from earlier ones in the
 # org filters.

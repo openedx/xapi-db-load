@@ -85,6 +85,20 @@ class BaseBackendTasks:
             for task_class in task_classes
         ]
 
+    def course_enrollment_tasks(
+        self, task_class: Type[Waiter], **kwargs
+    ) -> List[Waiter]:
+        """
+        Return the course enrollment task, unless the config turns it off.
+
+        Before the tutor-contrib-aspects migration 0046 the
+        ``event_sink.course_enrollment`` table has other columns, and the
+        insert would fail.
+        """
+        if not self.event_generator.writes_course_enrollments:
+            return []
+        return [task_class(self.config, self.logger, self.event_generator, **kwargs)]
+
     def get_backend_summary(self) -> Dict:
         """
         Get a dict describing our backend configuration.

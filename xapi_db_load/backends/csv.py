@@ -50,6 +50,7 @@ class AsyncCSVTasks(BaseBackendTasks):
             WriteCSVCourses(self.config, self.logger, self.event_generator),
             WriteCSVCatalogPathways(self.config, self.logger, self.event_generator),
             WriteCSVPathwayEnrollments(self.config, self.logger, self.event_generator),
+            *self.course_enrollment_tasks(WriteCSVCourseEnrollments),
             *self.competency_tasks(
                 WriteCSVStudentCompetencyStatuses,
                 WriteCSVStudentCompetencyCourseStatuses,
@@ -297,6 +298,44 @@ class WriteCSVPathwayEnrollments(XAPILakeCSVAsync):
                         str(e["is_active"]).lower(),
                         dump_id,
                         dump_time,
+                    )
+                )
+                self.update_completed_task_count(increment_by=1)
+
+
+class WriteCSVCourseEnrollments(XAPILakeCSVAsync):
+    """Writes course enrollment data to a gzipped CSV file."""
+
+    task_name = "Write CSV Course Enrollments"
+    schema = "event_sink"
+    table = "course_enrollment"
+    filename = "course_enrollments.csv.gz"
+
+    async def _run_task(self):
+        """
+        Write out the course enrollments data file, all under one dump.
+        """
+        async with self.get_csv_handle("course_enrollments") as enrollment_csv_writer:
+            self.update_total_task_count(
+                self.event_generator.get_course_enrollment_count()
+            )
+
+            dump_id = str(uuid.uuid4())
+            # Without a UTC offset, which ClickHouse's basic DateTime64 parser
+            # doesn't take.
+            dump_time = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")
+
+            for e in self.event_generator.get_course_enrollments():
+                enrollment_csv_writer.writerow(
+                    (
+                        e["id"],
+                        e["course_key"],
+                        e["created"],
+                        str(e["is_active"]).lower(),
+                        e["mode"],
+                        dump_id,
+                        dump_time,
+                        e["actor_id"],
                     )
                 )
                 self.update_completed_task_count(increment_by=1)

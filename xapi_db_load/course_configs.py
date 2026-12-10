@@ -233,6 +233,23 @@ class RandomCourse:
         random_second = randrange(int_delta)
         return start_datetime + datetime.timedelta(seconds=random_second)
 
+    def unique_enrollments(self) -> List[EnrolledActor]:
+        """
+        Return one enrollment per learner, the earliest one drawn for each.
+
+        ``actors`` is drawn with replacement, so a learner can appear twice.
+        The course enrollment rows and the competency statuses both come from
+        this list, so they agree on who is enrolled and since when. Events
+        are dated after one of the learner's enrollments, so after the
+        earliest: none comes before the enrollment kept here.
+        """
+        earliest: dict[int, EnrolledActor] = {}
+        for enrolled in self.actors:
+            kept = earliest.get(enrolled.actor.user_id)
+            if kept is None or enrolled.enroll_datetime < kept.enroll_datetime:
+                earliest[enrolled.actor.user_id] = enrolled
+        return list(earliest.values())
+
     def get_enrolled_actor(self) -> EnrolledActor:
         """
         Return an actor from those known in this course.

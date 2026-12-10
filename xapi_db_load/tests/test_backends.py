@@ -14,6 +14,7 @@ from unittest.mock import (
     patch,
 )
 
+import chdb
 import yaml
 from click.testing import CliRunner
 from clickhouse_connect.driver.exceptions import DatabaseError
@@ -111,6 +112,14 @@ def test_csv_backend(tmp_path):
                 assert len(csv.readlines()) == expected, (
                     f"Bad row count in csv file {prefix}.csv.gz."
                 )
+
+        # One row per learner and course: a learner drawn twice for a course
+        # counts once, so there can be fewer rows than enrollment events.
+        with gzip.open(
+            os.path.join(test_config["log_dir"], "course_enrollments.csv.gz"), "r"
+        ) as csv:
+            num_course_enrollments = len(csv.readlines())
+        assert 0 < num_course_enrollments <= expected_enrollments
 
 
 @patch(
@@ -268,6 +277,61 @@ def test_chdb_backend(_mock_ch, _mock_chdb, _mock_boto, tmp_path):
     assert "Run duration was" in result.output
 
 
+# The s3() destination of a CHDB write: the URL, key, secret and format, none
+# of which hold a quote, then the quoted table definition.
+S3_DESTINATION_RE = re.compile(
+    r"s3\(\s*'[^']*/([^'/]+)',\s*'[^']*',\s*'[^']*',\s*'NATIVE',", re.S
+)
+
+
+@patch(
+    "xapi_db_load.backends.base_async_backend.clickhouse_connect",
+    new_callable=AsyncMock,
+)
+@patch(
+    "xapi_db_load.backends.chdb.boto3",
+    new_callable=AsyncMock,
+)
+def test_chdb_backend_sql_runs_in_chdb(_mock_boto, _mock_ch, tmp_path):
+    """
+    Every SQL statement the CHDB tasks write runs in real CHDB, with the s3()
+    destination swapped for a local file(), and the course enrollment files
+    keep the table's types.
+
+    The other CHDB tests mock CHDB, so they never parse the SQL.
+    """
+    run_in_chdb = chdb.query
+
+    def write_to_file(sql):
+        return run_in_chdb(
+            S3_DESTINATION_RE.sub(rf"file('{tmp_path}/\1', 'Native',", sql)
+        )
+
+    test_path = "xapi_db_load/tests/fixtures/small_chdb_config.yaml"
+    with (
+        patch("xapi_db_load.backends.chdb.chdb.query", side_effect=write_to_file),
+        override_config(test_path, tmp_path, batch_size=2),
+    ):
+        result = CliRunner().invoke(
+            load_db, f"--config_file {test_path}", catch_exceptions=False
+        )
+
+    assert "ALL TASKS DONE!" in result.output
+    assert len(list(tmp_path.glob("course_enrollment_*.native.lz4"))) > 1
+    enrollments = run_in_chdb(
+        f"""
+        SELECT count(), uniqExact(course_key, actor_id), any(toTypeName(time_last_dumped))
+        FROM file('{tmp_path}/course_enrollment_*.native.lz4', 'Native')
+        """,
+        "CSV",
+    )
+    rows, unique_rows, dump_time_type = next(csv_reader([str(enrollments).strip()]))
+    assert int(rows) > 0
+    # One row per learner and course run.
+    assert rows == unique_rows
+    assert dump_time_type == "DateTime64(6, 'UTC')"
+
+
 def _read_csv(test_config, prefix):
     """Return the rows of one gzipped CSV output file."""
     with gzip.open(
@@ -316,6 +380,27 @@ def test_csv_backend_tags_load(tmp_path):
             assert not os.path.exists(
                 os.path.join(test_config["log_dir"], f"{prefix}.csv.gz")
             )
+
+
+def test_csv_backend_without_course_enrollments(tmp_path):
+    """
+    write_course_enrollments: false runs no course enrollment task, so a load
+    into an install before migration 0046 never tries the table.
+    """
+    test_path = "xapi_db_load/tests/fixtures/small_csv_config.yaml"
+
+    with override_config(
+        test_path, tmp_path, write_course_enrollments=False
+    ) as test_config:
+        result = CliRunner().invoke(
+            load_db, f"--config_file {test_path}", catch_exceptions=False
+        )
+
+        assert "ALL TASKS DONE!" in result.output
+        assert "Course Enrollments" not in result.output
+        assert not os.path.exists(
+            os.path.join(test_config["log_dir"], "course_enrollments.csv.gz")
+        )
 
 
 @patch(

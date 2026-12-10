@@ -15,6 +15,7 @@ from datetime import (
     UTC,
     datetime,
 )
+from itertools import batched
 from logging import Logger
 from threading import Lock
 from typing import (
@@ -84,6 +85,9 @@ class AsyncCHDBTasks(BaseBackendTasks):
                 self.logger,
                 self.event_generator,
                 self.db_loader,
+            ),
+            *self.course_enrollment_tasks(
+                WriteCourseEnrollments, db_loader=self.db_loader
             ),
             *self.competency_tasks(
                 WriteStudentCompetencyStatuses,
@@ -257,6 +261,10 @@ class XAPILakeCHDBAsync(QueueBackend):  # pylint: disable=abstract-method
             "" if not self.partition_key else f"PARTITION BY {self.partition_key}"
         )
 
+        # The definition is a quoted literal in the SQL, so its own quotes (as in
+        # DateTime64(6, 'UTC')) must be escaped.
+        table_definition = self.table_definition.replace("'", "\\'")
+
         # s3_truncate_on_insert means that CHDB will overwrite existing files instead of failing.
         sql = f"""
         INSERT INTO TABLE FUNCTION
@@ -265,7 +273,7 @@ class XAPILakeCHDBAsync(QueueBackend):  # pylint: disable=abstract-method
                 '{self.config["s3_key"]}',
                 '{self.config["s3_secret"]}',
                 'NATIVE',
-                '{self.table_definition}'
+                '{table_definition}'
             )
             {partition_statment}
             SETTINGS s3_truncate_on_insert=1
@@ -680,6 +688,58 @@ class WritePathwayEnrollments(XAPILakeCHDBAsync):  # pylint: disable=abstract-me
 
         if out_data:
             await self._write_list_sql_retry(out_data, "pathway_enrollment")
+
+
+class WriteCourseEnrollments(XAPILakeCHDBAsync):  # pylint: disable=abstract-method
+    """
+    Write the course enrollments to S3 using CHDB, all under one dump.
+
+    The rows are written batch_size at a time, one file per batch, so neither
+    the rows nor the SQL of a large load are held in memory at once.
+    """
+
+    task_name = "Insert Course Enrollments"
+    schema = "event_sink"
+    table = "course_enrollment"
+    s3_load_prefix = "course_enrollment_"
+    table_definition = """
+    `id` Int32,
+    `course_key` String,
+    `created` String,
+    `is_active` Bool,
+    `mode` String,
+    `dump_id` UUID,
+    `time_last_dumped` DateTime64(6, 'UTC'),
+    `actor_id` String
+    """
+
+    async def _run_task(self):
+        """
+        Insert the course enrollments into the event sink db.
+        """
+        self.update_total_task_count(self.event_generator.get_course_enrollment_count())
+
+        dump_id = str(uuid.uuid4())
+        dump_time = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")
+
+        for i, batch in enumerate(
+            batched(self.event_generator.get_course_enrollments(), self.batch_size)
+        ):
+            out_data = [
+                f"""(
+                {e["id"]},
+                '{e["course_key"]}',
+                '{e["created"]}',
+                {str(e["is_active"]).lower()},
+                '{e["mode"]}',
+                '{dump_id}',
+                '{dump_time}',
+                '{e["actor_id"]}'
+            )"""
+                for e in batch
+            ]
+            await self._write_list_sql_retry(out_data, f"course_enrollment_{i}")
+            self.update_completed_task_count(increment_by=len(batch))
 
 
 class WriteStudentCompetencyStatuses(XAPILakeCHDBAsync):  # pylint: disable=abstract-method
