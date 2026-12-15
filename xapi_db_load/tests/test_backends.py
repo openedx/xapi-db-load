@@ -518,3 +518,96 @@ def test_chdb_failed_write_does_not_leak_credentials(
     assert "fake-secret" not in str(result.exception)
     assert "fake-secret" not in result.output
     assert "fake-key" not in result.output
+
+
+# A db_name other than the default "xapi", which every backend must write the
+# xAPI events to.
+CUSTOM_XAPI_DB = "custom_xapi"
+
+
+@patch(
+    "xapi_db_load.backends.base_async_backend.clickhouse_connect",
+    new_callable=AsyncMock,
+)
+def test_clickhouse_backend_writes_xapi_events_to_db_name(mock_clickhouse_connect, tmp_path):
+    """The xAPI events, initial enrollments included, go to the db_name schema."""
+    test_path = "xapi_db_load/tests/fixtures/small_clickhouse_config.yaml"
+
+    with override_config(test_path, tmp_path, db_name=CUSTOM_XAPI_DB):
+        result = CliRunner().invoke(
+            load_db, f"--config_file {test_path}", catch_exceptions=False
+        )
+
+    assert "ALL TASKS DONE!" in result.output
+    client = mock_clickhouse_connect.get_async_client.return_value
+    xapi_inserts = [
+        c for c in client.insert.call_args_list if c.args[0] == "xapi_events_all"
+    ]
+    assert xapi_inserts
+    assert {c.kwargs["database"] for c in xapi_inserts} == {CUSTOM_XAPI_DB}
+
+
+@patch(
+    "xapi_db_load.backends.base_async_backend.clickhouse_connect",
+    new_callable=AsyncMock,
+)
+def test_csv_backend_loads_xapi_events_to_db_name(mock_clickhouse_connect, tmp_path):
+    """Loading the CSV files from S3 puts the xAPI events in the db_name schema."""
+    test_path = "xapi_db_load/tests/fixtures/small_csv_config.yaml"
+
+    with override_config(
+        test_path,
+        tmp_path,
+        db_name=CUSTOM_XAPI_DB,
+        load_from_s3_after=True,
+        s3_source_location="https://fake-bucket.s3.amazonaws.com/logs/",
+        s3_key="fake-key",
+        s3_secret="fake-secret",
+    ):
+        result = CliRunner().invoke(
+            load_db, f"--config_file {test_path}", catch_exceptions=False
+        )
+
+    assert "ALL TASKS DONE!" in result.output
+    sql = " ".join(
+        str(c.args[0])
+        for c in mock_clickhouse_connect.get_async_client.return_value.command.call_args_list
+    )
+    assert f"INSERT INTO {CUSTOM_XAPI_DB}.xapi_events_all" in sql
+    assert "INSERT INTO xapi.xapi_events_all" not in sql
+
+
+@patch(
+    "xapi_db_load.backends.base_async_backend.clickhouse_connect",
+    new_callable=AsyncMock,
+)
+@patch("xapi_db_load.backends.chdb.chdb")
+@patch(
+    "xapi_db_load.backends.chdb.boto3",
+    new_callable=AsyncMock,
+)
+def test_chdb_backend_loads_xapi_events_to_db_name(
+    _mock_boto, _mock_chdb, mock_clickhouse_connect, tmp_path
+):
+    """
+    Loading the CHDB files from S3 puts the xAPI events, initial enrollments
+    included, in the db_name schema.
+    """
+    test_path = "xapi_db_load/tests/fixtures/small_chdb_config.yaml"
+
+    with override_config(test_path, tmp_path, db_name=CUSTOM_XAPI_DB):
+        result = CliRunner().invoke(
+            load_db, f"--config_file {test_path}", catch_exceptions=False
+        )
+
+    assert "ALL TASKS DONE!" in result.output
+    loads = [
+        str(c.args[0])
+        for c in mock_clickhouse_connect.get_async_client.return_value.command.call_args_list
+        if "xapi_events_all" in str(c.args[0])
+    ]
+    # The random events' files and the initial enrollments' files.
+    assert any("/xapi_" in sql for sql in loads)
+    assert any("initial_enrollments_xapi_" in sql for sql in loads)
+    for sql in loads:
+        assert f"INSERT INTO {CUSTOM_XAPI_DB}.xapi_events_all" in sql

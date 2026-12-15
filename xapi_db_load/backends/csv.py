@@ -142,9 +142,12 @@ class WriteCSVXAPIEvents(XAPILakeCSVAsync):
     """Writes xAPI events to a gzipped CSV file."""
 
     task_name = "Write CSV xAPI"
-    schema = "xapi"
     table = "xapi_events_all"
     filename = "xapi.csv.gz"
+
+    def __init__(self, config, logger, event_generator):
+        super().__init__(config, logger, event_generator)
+        self.schema = self.database
 
     async def _run_task(self):
         """

@@ -179,7 +179,7 @@ class InsertXAPIEvents(XAPILakeClickhouseAsync):  # pylint: disable=abstract-met
             "xapi_events_all",
             out_data,
             column_names=["event_id", "emission_time", "event"],
-            database="xapi",
+            database=self.database,
         )
 
     def _format_row(self, row: dict) -> tuple:

@@ -344,7 +344,6 @@ class WriteXAPIEvents(XAPILakeCHDBAsync):
     # with this. If we find that we get "too many files" errors in ClickHouse, we can change this to
     # toYYYYMM instead, but that slows down the load a fair amount.
     partition_key = "toYear(emission_time)"
-    schema = "xapi"
     table = "xapi_events_all"
     s3_load_prefix = "xapi_"
 
@@ -357,6 +356,7 @@ class WriteXAPIEvents(XAPILakeCHDBAsync):
     ):
         super().__init__(config, logger, event_generator, db_loader)
         self.num_xapi_batches = config["num_xapi_batches"]
+        self.schema = self.database
 
     async def _get_batch_sql(self) -> List[str]:
         """
@@ -439,7 +439,6 @@ class WriteInitialEnrollments(WriteXAPIEvents):
     """
 
     task_name = "Insert Initial Enrollments"
-    schema = "xapi"
     table = "xapi_events_all"
     # Since WriteXAPIEvents uses the xapi_ prefix, we need to use a prefix that does not begin
     # with xapi_ here, or those events will be loaded twice.
