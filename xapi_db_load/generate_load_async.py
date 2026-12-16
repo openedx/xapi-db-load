@@ -28,8 +28,10 @@ from xapi_db_load.constants import (
     COMPETENCY_MASTERY_MEDIAN_DAYS_RANGE,
     COMPETENCY_MASTERY_SIGMA,
     COURSE_ID_SHORT_LENGTH,
+    COURSE_UNENROLLED_RATIO,
     DEFAULT_FIRST_CATALOG_PATHWAY_ID,
     DEFAULT_FIRST_COMPETENCY_CRITERIA_GROUP_ID,
+    DEFAULT_FIRST_COURSE_ENROLLMENT_ID,
     DEFAULT_FIRST_OBJECT_TAG_ID,
     DEFAULT_FIRST_PATHWAY_ENROLLMENT_ID,
     DEFAULT_FIRST_STUDENT_COMPETENCY_COURSE_STATUS_ID,
@@ -42,6 +44,7 @@ from xapi_db_load.constants import (
     DEFAULT_ORG_PREFIX,
     DEFAULT_TAXONOMY_EXPORT_ID,
     DEFAULT_TAXONOMY_TYPE,
+    ENROLLMENT_MODES,
     MASTERY_STATUS_ATTEMPTED_NOT_DEMONSTRATED,
     MASTERY_STATUS_DEMONSTRATED,
     MASTERY_STATUS_NAMES,
@@ -222,6 +225,7 @@ POSITIVE_ID_CONFIG_KEYS = (
     "first_student_competency_status_id",
     "first_student_competency_course_status_id",
     "first_competency_criteria_group_id",
+    "first_course_enrollment_id",
 )
 
 
@@ -245,6 +249,9 @@ class EventGenerator(Waiter):  # pylint: disable=abstract-method
         self.orgs: List[str] = []
         self.catalog_pathways: List[Dict] = []
         self.pathway_enrollments: List[Dict] = []
+        # Seeds the draws of the course enrollment rows, which are made anew on
+        # each read (get_course_enrollments); None when they are not written.
+        self.course_enrollment_seed: int | None = None
         self.taxonomies: Dict = {}
         self.taxonomy_ids: Dict[str, int] = {}
         self.tags: List = []
@@ -310,6 +317,7 @@ class EventGenerator(Waiter):  # pylint: disable=abstract-method
         self.setup_actors()
         self.complete_pct = 0.3
         await self.setup_courses()
+        self.setup_course_enrollments()
         # Needs the courses, to enroll learners of the pathway's org.
         self.setup_pathway_enrollments()
         # Needs the courses, whose blocks it tags.
@@ -377,6 +385,75 @@ class EventGenerator(Waiter):  # pylint: disable=abstract-method
                     "modified": to_sink_datetime(modified),
                 }
             )
+
+    @property
+    def writes_course_enrollments(self) -> bool:
+        """
+        Whether the backends write ``event_sink.course_enrollment``.
+
+        Off with ``write_course_enrollments: false``, for Aspects installs
+        without the tutor-contrib-aspects migration 0046, whose table still has
+        the ``username`` and ``user_id`` columns.
+        """
+        return bool(self.config.get("write_course_enrollments", True))
+
+    def setup_course_enrollments(self) -> None:
+        """
+        Fix the seed of the course enrollment rows.
+
+        The rows are not kept: at about 370 bytes each, a large load would hold
+        gigabytes of them. ``get_course_enrollments`` draws them as the
+        backends read them, from this seed, so every read gives the same rows.
+        """
+        if not self.writes_course_enrollments:
+            return
+        self.course_enrollment_seed = random.getrandbits(64)
+
+    def get_course_enrollment_count(self) -> int:
+        """
+        Return the number of rows ``get_course_enrollments`` yields.
+        """
+        if self.course_enrollment_seed is None:
+            return 0
+        return sum(len(course.unique_enrollments()) for course in self.courses)
+
+    def get_course_enrollments(self) -> Generator[Dict, None, None]:
+        """
+        Yield one course enrollment per learner and course run.
+
+        Each learner the course enrolled at setup gets one row
+        (``RandomCourse.unique_enrollments``), created at their earliest
+        enrollment time, which their activity and competency statuses in the
+        course come after. ``actor_id`` is the actor's xAPI id, as written by
+        the platform-plugin-aspects ``course_enrollment`` sink since 4.0.0, so
+        the table holds no username or user id. About
+        ``COURSE_UNENROLLED_RATIO`` of the enrollments end up unenrolled
+        (``is_active`` False).
+
+        Rows match the ``event_sink.course_enrollment`` table of migration 0046.
+        The ``is_active`` and ``mode`` draws come from
+        ``course_enrollment_seed``, so the rows are the same on every call.
+        """
+        if self.course_enrollment_seed is None:
+            return
+        rng = random.Random(self.course_enrollment_seed)
+        next_id = self.config.get(
+            "first_course_enrollment_id", DEFAULT_FIRST_COURSE_ENROLLMENT_ID
+        )
+        for course in self.courses:
+            # The same enrollments the competency statuses are drawn from.
+            for enrolled in course.unique_enrollments():
+                yield {
+                    "id": next_id,
+                    "course_key": course.course_id,
+                    "created": to_sink_datetime(
+                        _as_utc_datetime(enrolled.enroll_datetime)
+                    ),
+                    "is_active": rng.random() >= COURSE_UNENROLLED_RATIO,
+                    "mode": rng.choice(ENROLLMENT_MODES),
+                    "actor_id": enrolled.actor.id,
+                }
+                next_id += 1
 
     def setup_pathway_enrollments(self) -> None:
         """
@@ -530,11 +607,9 @@ class EventGenerator(Waiter):  # pylint: disable=abstract-method
         for course in self.courses:
             assessed_tag_ids = {o["tag_id"] for o in course.get_object_tags()}
             course_end = min(_as_utc_datetime(course.end_date), run_end)
-            # course.actors is drawn with replacement, so a learner can be enrolled
-            # twice; keep one enrollment each, or they get two statuses per
-            # competency in the same course.
-            learners = {e.actor.user_id: e for e in course.actors}
-            for enrolled in learners.values():
+            # One enrollment per learner, or they get two statuses per competency
+            # in the same course.
+            for enrolled in course.unique_enrollments():
                 enrolled_at = _as_utc_datetime(enrolled.enroll_datetime)
                 for tag_id in assessed_tag_ids:
                     drawn_status_id = random.choices(

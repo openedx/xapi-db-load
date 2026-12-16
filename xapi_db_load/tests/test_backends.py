@@ -14,6 +14,7 @@ from unittest.mock import (
     patch,
 )
 
+import chdb
 import yaml
 from click.testing import CliRunner
 from clickhouse_connect.driver.exceptions import DatabaseError
@@ -111,6 +112,14 @@ def test_csv_backend(tmp_path):
                 assert len(csv.readlines()) == expected, (
                     f"Bad row count in csv file {prefix}.csv.gz."
                 )
+
+        # One row per learner and course: a learner drawn twice for a course
+        # counts once, so there can be fewer rows than enrollment events.
+        with gzip.open(
+            os.path.join(test_config["log_dir"], "course_enrollments.csv.gz"), "r"
+        ) as csv:
+            num_course_enrollments = len(csv.readlines())
+        assert 0 < num_course_enrollments <= expected_enrollments
 
 
 @patch(
@@ -268,6 +277,61 @@ def test_chdb_backend(_mock_ch, _mock_chdb, _mock_boto, tmp_path):
     assert "Run duration was" in result.output
 
 
+# The s3() destination of a CHDB write: the URL, key, secret and format, none
+# of which hold a quote, then the quoted table definition.
+S3_DESTINATION_RE = re.compile(
+    r"s3\(\s*'[^']*/([^'/]+)',\s*'[^']*',\s*'[^']*',\s*'NATIVE',", re.S
+)
+
+
+@patch(
+    "xapi_db_load.backends.base_async_backend.clickhouse_connect",
+    new_callable=AsyncMock,
+)
+@patch(
+    "xapi_db_load.backends.chdb.boto3",
+    new_callable=AsyncMock,
+)
+def test_chdb_backend_sql_runs_in_chdb(_mock_boto, _mock_ch, tmp_path):
+    """
+    Every SQL statement the CHDB tasks write runs in real CHDB, with the s3()
+    destination swapped for a local file(), and the course enrollment files
+    keep the table's types.
+
+    The other CHDB tests mock CHDB, so they never parse the SQL.
+    """
+    run_in_chdb = chdb.query
+
+    def write_to_file(sql):
+        return run_in_chdb(
+            S3_DESTINATION_RE.sub(rf"file('{tmp_path}/\1', 'Native',", sql)
+        )
+
+    test_path = "xapi_db_load/tests/fixtures/small_chdb_config.yaml"
+    with (
+        patch("xapi_db_load.backends.chdb.chdb.query", side_effect=write_to_file),
+        override_config(test_path, tmp_path, batch_size=2),
+    ):
+        result = CliRunner().invoke(
+            load_db, f"--config_file {test_path}", catch_exceptions=False
+        )
+
+    assert "ALL TASKS DONE!" in result.output
+    assert len(list(tmp_path.glob("course_enrollment_*.native.lz4"))) > 1
+    enrollments = run_in_chdb(
+        f"""
+        SELECT count(), uniqExact(course_key, actor_id), any(toTypeName(time_last_dumped))
+        FROM file('{tmp_path}/course_enrollment_*.native.lz4', 'Native')
+        """,
+        "CSV",
+    )
+    rows, unique_rows, dump_time_type = next(csv_reader([str(enrollments).strip()]))
+    assert int(rows) > 0
+    # One row per learner and course run.
+    assert rows == unique_rows
+    assert dump_time_type == "DateTime64(6, 'UTC')"
+
+
 def _read_csv(test_config, prefix):
     """Return the rows of one gzipped CSV output file."""
     with gzip.open(
@@ -316,6 +380,27 @@ def test_csv_backend_tags_load(tmp_path):
             assert not os.path.exists(
                 os.path.join(test_config["log_dir"], f"{prefix}.csv.gz")
             )
+
+
+def test_csv_backend_without_course_enrollments(tmp_path):
+    """
+    write_course_enrollments: false runs no course enrollment task, so a load
+    into an install before migration 0046 never tries the table.
+    """
+    test_path = "xapi_db_load/tests/fixtures/small_csv_config.yaml"
+
+    with override_config(
+        test_path, tmp_path, write_course_enrollments=False
+    ) as test_config:
+        result = CliRunner().invoke(
+            load_db, f"--config_file {test_path}", catch_exceptions=False
+        )
+
+        assert "ALL TASKS DONE!" in result.output
+        assert "Course Enrollments" not in result.output
+        assert not os.path.exists(
+            os.path.join(test_config["log_dir"], "course_enrollments.csv.gz")
+        )
 
 
 @patch(
@@ -433,3 +518,96 @@ def test_chdb_failed_write_does_not_leak_credentials(
     assert "fake-secret" not in str(result.exception)
     assert "fake-secret" not in result.output
     assert "fake-key" not in result.output
+
+
+# A db_name other than the default "xapi", which every backend must write the
+# xAPI events to.
+CUSTOM_XAPI_DB = "custom_xapi"
+
+
+@patch(
+    "xapi_db_load.backends.base_async_backend.clickhouse_connect",
+    new_callable=AsyncMock,
+)
+def test_clickhouse_backend_writes_xapi_events_to_db_name(mock_clickhouse_connect, tmp_path):
+    """The xAPI events, initial enrollments included, go to the db_name schema."""
+    test_path = "xapi_db_load/tests/fixtures/small_clickhouse_config.yaml"
+
+    with override_config(test_path, tmp_path, db_name=CUSTOM_XAPI_DB):
+        result = CliRunner().invoke(
+            load_db, f"--config_file {test_path}", catch_exceptions=False
+        )
+
+    assert "ALL TASKS DONE!" in result.output
+    client = mock_clickhouse_connect.get_async_client.return_value
+    xapi_inserts = [
+        c for c in client.insert.call_args_list if c.args[0] == "xapi_events_all"
+    ]
+    assert xapi_inserts
+    assert {c.kwargs["database"] for c in xapi_inserts} == {CUSTOM_XAPI_DB}
+
+
+@patch(
+    "xapi_db_load.backends.base_async_backend.clickhouse_connect",
+    new_callable=AsyncMock,
+)
+def test_csv_backend_loads_xapi_events_to_db_name(mock_clickhouse_connect, tmp_path):
+    """Loading the CSV files from S3 puts the xAPI events in the db_name schema."""
+    test_path = "xapi_db_load/tests/fixtures/small_csv_config.yaml"
+
+    with override_config(
+        test_path,
+        tmp_path,
+        db_name=CUSTOM_XAPI_DB,
+        load_from_s3_after=True,
+        s3_source_location="https://fake-bucket.s3.amazonaws.com/logs/",
+        s3_key="fake-key",
+        s3_secret="fake-secret",
+    ):
+        result = CliRunner().invoke(
+            load_db, f"--config_file {test_path}", catch_exceptions=False
+        )
+
+    assert "ALL TASKS DONE!" in result.output
+    sql = " ".join(
+        str(c.args[0])
+        for c in mock_clickhouse_connect.get_async_client.return_value.command.call_args_list
+    )
+    assert f"INSERT INTO {CUSTOM_XAPI_DB}.xapi_events_all" in sql
+    assert "INSERT INTO xapi.xapi_events_all" not in sql
+
+
+@patch(
+    "xapi_db_load.backends.base_async_backend.clickhouse_connect",
+    new_callable=AsyncMock,
+)
+@patch("xapi_db_load.backends.chdb.chdb")
+@patch(
+    "xapi_db_load.backends.chdb.boto3",
+    new_callable=AsyncMock,
+)
+def test_chdb_backend_loads_xapi_events_to_db_name(
+    _mock_boto, _mock_chdb, mock_clickhouse_connect, tmp_path
+):
+    """
+    Loading the CHDB files from S3 puts the xAPI events, initial enrollments
+    included, in the db_name schema.
+    """
+    test_path = "xapi_db_load/tests/fixtures/small_chdb_config.yaml"
+
+    with override_config(test_path, tmp_path, db_name=CUSTOM_XAPI_DB):
+        result = CliRunner().invoke(
+            load_db, f"--config_file {test_path}", catch_exceptions=False
+        )
+
+    assert "ALL TASKS DONE!" in result.output
+    loads = [
+        str(c.args[0])
+        for c in mock_clickhouse_connect.get_async_client.return_value.command.call_args_list
+        if "xapi_events_all" in str(c.args[0])
+    ]
+    # The random events' files and the initial enrollments' files.
+    assert any("/xapi_" in sql for sql in loads)
+    assert any("initial_enrollments_xapi_" in sql for sql in loads)
+    for sql in loads:
+        assert f"INSERT INTO {CUSTOM_XAPI_DB}.xapi_events_all" in sql

@@ -58,6 +58,17 @@ DEFAULT_FIRST_PATHWAY_ENROLLMENT_ID = 100001
 # Share of fake Pathway Enrollments that end up unenrolled (``is_active`` False).
 PATHWAY_UNENROLLED_RATIO = 0.1
 
+# First id given to a fake course enrollment (``event_sink.course_enrollment``)
+# when ``first_course_enrollment_id`` is not set, kept above the ids of real
+# enrollments for the same reason as ``DEFAULT_FIRST_CATALOG_PATHWAY_ID``.
+DEFAULT_FIRST_COURSE_ENROLLMENT_ID = 100001
+
+# Share of fake course enrollments that end up unenrolled (``is_active`` False).
+COURSE_UNENROLLED_RATIO = 0.1
+
+# Enrollment modes drawn for fake course enrollments and registration events.
+ENROLLMENT_MODES = ("audit", "honor", "verified")
+
 # Defaults of the ``org_prefix``, ``taxonomy_export_id`` and ``taxonomy_type``
 # config keys (see README for what each does).
 DEFAULT_ORG_PREFIX = "Org"

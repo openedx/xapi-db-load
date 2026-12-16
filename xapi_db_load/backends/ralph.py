@@ -16,6 +16,7 @@ from xapi_db_load.backends.base_async_backend import BaseBackendTasks
 from xapi_db_load.backends.clickhouse import (
     InsertBlocks,
     InsertCatalogPathways,
+    InsertCourseEnrollments,
     InsertCourses,
     InsertExternalIDs,
     InsertInitialEnrollments,
@@ -47,6 +48,7 @@ class AsyncRalphTasks(BaseBackendTasks):
             InsertCourses(self.config, self.logger, self.event_generator),
             InsertCatalogPathways(self.config, self.logger, self.event_generator),
             InsertPathwayEnrollments(self.config, self.logger, self.event_generator),
+            *self.course_enrollment_tasks(InsertCourseEnrollments),
             *self.competency_tasks(
                 InsertStudentCompetencyStatuses, InsertStudentCompetencyCourseStatuses
             ),

@@ -6,6 +6,8 @@ import json
 from random import choice
 from uuid import uuid4
 
+from xapi_db_load.constants import ENROLLMENT_MODES
+
 from .xapi_common import XAPIBase
 
 
@@ -55,7 +57,7 @@ class BaseRegistration(XAPIBase):
         """
         Given the inputs, return an xAPI statement.
         """
-        enrollment_mode = choice(("audit", "honor", "verified"))
+        enrollment_mode = choice(ENROLLMENT_MODES)
         event = {
             "id": event_id,
             "actor": {

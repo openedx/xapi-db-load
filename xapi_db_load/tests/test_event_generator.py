@@ -13,11 +13,13 @@ import pytest
 from xapi_db_load.constants import (
     COMPETENCY_MASTERY_MEDIAN_DAYS_RANGE,
     DEFAULT_FIRST_CATALOG_PATHWAY_ID,
+    DEFAULT_FIRST_COURSE_ENROLLMENT_ID,
     DEFAULT_FIRST_PATHWAY_ENROLLMENT_ID,
     DEFAULT_FIRST_STUDENT_COMPETENCY_COURSE_STATUS_ID,
     DEFAULT_FIRST_STUDENT_COMPETENCY_STATUS_ID,
     DEFAULT_NUM_CATALOG_PATHWAYS,
     DEFAULT_NUM_ENROLLMENTS_PER_PATHWAY,
+    ENROLLMENT_MODES,
     PATHWAY_CATEGORIES,
 )
 from xapi_db_load.course_configs import Actor
@@ -124,6 +126,11 @@ def test_valid_config_does_not_raise():
             {"first_student_competency_course_status_id": True},
             "first_student_competency_course_status_id must be a positive integer",
             id="course_status_id_bool",
+        ),
+        pytest.param(
+            {"first_course_enrollment_id": 0},
+            "first_course_enrollment_id must be a positive integer",
+            id="course_enrollment_id_zero",
         ),
         pytest.param(
             {"taxonomy_type": "competencies"},
@@ -315,6 +322,133 @@ def test_pathway_enrollments_defaults():
         assert modified.date() <= gen.end_date
         if e["is_active"]:
             assert created == modified
+
+
+def test_course_enrollments_one_per_learner_and_course_run():
+    """
+    Every learner a course enrolled gets one row, created at their enrollment
+    time, with their xAPI id and no username or user id; ids count up from the
+    default first id.
+    """
+    gen = asyncio.run(
+        _make_enrolled_generator(num_course_sizes={"small": 4}, num_actors=5)
+    )
+    enrollments = list(gen.get_course_enrollments())
+    expected = {
+        (course.course_id, enrolled.actor.id): enrolled.enroll_datetime
+        for course in gen.courses
+        for enrolled in course.unique_enrollments()
+    }
+
+    assert len(enrollments) == len(expected)
+    assert [e["id"] for e in enrollments] == list(
+        range(
+            DEFAULT_FIRST_COURSE_ENROLLMENT_ID,
+            DEFAULT_FIRST_COURSE_ENROLLMENT_ID + len(enrollments),
+        )
+    )
+    for e in enrollments:
+        assert set(e) == {"id", "course_key", "created", "is_active", "mode", "actor_id"}
+        assert SINK_DATETIME_RE.match(e["created"]), e["created"]
+        enrolled_at = expected[(e["course_key"], e["actor_id"])]
+        assert datetime.datetime.fromisoformat(e["created"]) == _as_utc_datetime(
+            enrolled_at
+        )
+        assert e["mode"] in ENROLLMENT_MODES
+        assert isinstance(e["is_active"], bool)
+
+
+def test_course_enrollments_first_id_and_inactive():
+    """first_course_enrollment_id moves the ids, and some learners unenroll."""
+    gen = asyncio.run(
+        _make_enrolled_generator(
+            num_actors=50,
+            num_course_sizes={"small": 10},
+            course_size_makeup={
+                "small": {
+                    "actors": 50,
+                    "problems": 1,
+                    "videos": 1,
+                    "chapters": 1,
+                    "sequences": 1,
+                    "verticals": 1,
+                    "forum_posts": 1,
+                }
+            },
+            first_course_enrollment_id=7,
+        )
+    )
+    enrollments = list(gen.get_course_enrollments())
+
+    assert enrollments[0]["id"] == 7
+    # 500 enrollments at a 10% unenroll ratio; both kinds are all but certain.
+    assert {e["is_active"] for e in enrollments} == {True, False}
+
+
+def test_course_enrollments_match_the_competency_statuses():
+    """
+    A learner enrolled twice in a course (actors are drawn with replacement)
+    gets one enrollment row, and every competency course status belongs to an
+    enrolled learner and comes after their enrollment.
+    """
+    gen = _competency_generator()
+    assert any(
+        len(course.unique_enrollments()) < len(course.actors) for course in gen.courses
+    ), "the fixture should enroll some learner twice"
+
+    enrolled_at = {}
+    for e in gen.get_course_enrollments():
+        key = (e["course_key"], e["actor_id"])
+        assert key not in enrolled_at, f"{key} is enrolled twice"
+        enrolled_at[key] = datetime.datetime.fromisoformat(e["created"])
+
+    assert gen.student_competency_course_statuses
+    for s in gen.student_competency_course_statuses:
+        key = (s["course_key"], s["actor_id"])
+        assert key in enrolled_at, f"{key} has a status but no enrollment"
+        assert enrolled_at[key] <= datetime.datetime.fromisoformat(s["created"])
+
+
+def test_course_enrollments_can_be_turned_off():
+    """write_course_enrollments: false writes none, for installs before 0046."""
+    gen = asyncio.run(_make_enrolled_generator(write_course_enrollments=False))
+
+    assert not gen.writes_course_enrollments
+    assert gen.get_course_enrollment_count() == 0
+    assert not list(gen.get_course_enrollments())
+
+
+def test_course_enrollments_are_the_same_on_every_read():
+    """
+    The rows are drawn anew on each read, from a seed fixed at setup, so two
+    backends reading them get the same is_active and mode draws, and the
+    count matches the rows.
+    """
+    gen = asyncio.run(_make_enrolled_generator(num_actors=50))
+
+    first = list(gen.get_course_enrollments())
+    assert first == list(gen.get_course_enrollments())
+    assert gen.get_course_enrollment_count() == len(first)
+
+
+def test_course_enrollments_come_before_the_enrollment_events():
+    """
+    A learner drawn twice for a course keeps their earliest enrollment, so
+    none of their enrollment events comes before their row's created.
+    """
+    gen = _competency_generator()
+    assert any(
+        len(course.unique_enrollments()) < len(course.actors) for course in gen.courses
+    ), "the fixture should enroll some learner twice"
+    created = {
+        (e["course_key"], e["actor_id"]): datetime.datetime.fromisoformat(e["created"])
+        for e in gen.get_course_enrollments()
+    }
+    course_keys = {course.course_url: course.course_id for course in gen.courses}
+
+    for event in gen.get_enrollment_events():
+        key = (course_keys[event["course_run_id"]], event["actor_id"])
+        assert _as_utc_datetime(event["emission_time"]) >= created[key], key
 
 
 def test_pathway_enrollments_prefer_learners_of_the_pathway_org():

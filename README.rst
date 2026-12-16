@@ -140,6 +140,9 @@ missing table or a column count mismatch:
   ``event_sink.student_competency_course_status`` (competency loads only).
 - ``0045_event_sink_taxonomy_type``: the ``taxonomy_type`` column of
   ``event_sink.taxonomy``, needed by every load.
+- ``0046_course_enrollment_actor_id``: ``event_sink.course_enrollment``
+  identified by ``actor_id``, without ``username`` and ``user_id`` (not
+  needed with ``write_course_enrollments: false``).
 
 
 
@@ -360,6 +363,18 @@ test::
     # The id given to the first fake Pathway Enrollment, kept above the ids of
     # real enrollments dumped by the LMS, as with first_catalog_pathway_id.
     first_pathway_enrollment_id: 100001
+
+    # Write one row per learner and course run to event_sink.course_enrollment,
+    # created at the learner's enrollment time and identified by their xAPI
+    # actor_id. About 10% of the enrollments are unenrolled (is_active false).
+    # The table has these columns only in Aspects installs that have run the
+    # tutor-contrib-aspects migration 0046_course_enrollment_actor_id. On older
+    # installs set this to false, or the course enrollment insert fails.
+    write_course_enrollments: true
+
+    # The id given to the first fake course enrollment, kept above the ids of
+    # real enrollments dumped by the LMS, as with first_catalog_pathway_id.
+    first_course_enrollment_id: 100001
 
     # Fake organizations are named <org_prefix>0, <org_prefix>1... A different
     # prefix keeps a load apart from earlier ones, or from real data, in the
