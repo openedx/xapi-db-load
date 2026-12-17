@@ -19,6 +19,7 @@ from typing import (
 
 from xapi_db_load.constants import (
     DEFAULT_LMS_URL,
+    OBJECT_TAGS_PER_BLOCK_RANGE,
     UUID_SHORT_LENGTH,
 )
 
@@ -87,6 +88,7 @@ class RandomCourse:
         self.forum_post_ids: List[str] = []
         self.actors: list[EnrolledActor] = []
         self.all_tags: list = []
+        self.subsection_tags_range: tuple[int, int] = OBJECT_TAGS_PER_BLOCK_RANGE
         self._object_tags: List[Dict] | None = None
         self.start_date: datetime.datetime | None = None
         self.end_date: datetime.datetime | None = None
@@ -104,8 +106,15 @@ class RandomCourse:
         course_size_makeup: dict,
         tags: list[str],
         lms_url: str = DEFAULT_LMS_URL,
+        subsection_tags_range: tuple[int, int] = OBJECT_TAGS_PER_BLOCK_RANGE,
     ) -> "RandomCourse":
-        """Populate this course with randomized blocks, dates, actors, and tags."""
+        """
+        Populate this course with randomized blocks, dates, actors, and tags.
+
+        ``subsection_tags_range`` is how many tags each subsection (sequential
+        block) gets, as ``random.randrange`` bounds; other blocks get
+        ``OBJECT_TAGS_PER_BLOCK_RANGE``.
+        """
         # pylint: disable=attribute-defined-outside-init
         self.course_uuid = course_uuid
         self.course_run = course_run
@@ -134,6 +143,7 @@ class RandomCourse:
         self.course_config_name = course_config_name
         self.course_config = course_size_makeup
         self.all_tags = tags
+        self.subsection_tags_range = subsection_tags_range
         self.configure()
 
         return self
@@ -443,7 +453,13 @@ class RandomCourse:
             )
             for block in getattr(self, block_type_attr):
                 cnt += 1
-                num_tags = randrange(0, 3)
+                num_tags = randrange(
+                    *(
+                        self.subsection_tags_range
+                        if block_type == "sequential"
+                        else OBJECT_TAGS_PER_BLOCK_RANGE
+                    )
+                )
 
                 for _ in range(num_tags):
                     tag = random.choice(self.all_tags)
