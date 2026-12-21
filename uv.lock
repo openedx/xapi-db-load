@@ -666,6 +666,10 @@ dependencies = [
     { name = "pyarrow" },
 ]
 wheels = [
+    { url = "https://files.pythonhosted.org/packages/34/4e/3b53dafdbc976e525936a691f9d4e30cccaf54c92a69261713ab901fd8ec/chdb_core-26.12.0-cp39-abi3-macosx_10_15_x86_64.whl", hash = "sha256:4edcda67145d3f6f87d6c986862ab9d0ac677216be6e06ad43af986f178f2793", size = 122469266, upload-time = "2026-12-21T04:37:14.918Z" },
+    { url = "https://files.pythonhosted.org/packages/62/0e/1cce92cc76d4ec5eb37b82912554195767b6f3c94f7c1b1422dd518a4b42/chdb_core-26.12.0-cp39-abi3-macosx_11_0_arm64.whl", hash = "sha256:61bed7f1c3daa4e338c4d77e0efaf7295080a645e31d261be6d1a08793e54c8b", size = 105277150, upload-time = "2026-12-21T04:08:26.298Z" },
+    { url = "https://files.pythonhosted.org/packages/d6/d8/702d73bbed34fd97d26c5882ba5e2c92cd722ac9fde8a9caa741f574b3f4/chdb_core-26.12.0-cp39-abi3-manylinux1_x86_64.manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:018fd6d957fa9c3d70f1aa93cad9c0aa944a38187eb57a7273b6c6d0a8539e4d", size = 166721851, upload-time = "2026-12-21T01:49:41.646Z" },
+    { url = "https://files.pythonhosted.org/packages/22/3b/218045622c20628e0861df9828385b9d5cec8388913e55023eb38e64d576/chdb_core-26.12.0-cp39-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:7a0b954c2f5407bc3bf985fb5bdb864ae6c6baae11308bb5ebed05849dd82625", size = 149051919, upload-time = "2026-12-21T02:44:33.684Z" },
     { url = "https://files.pythonhosted.org/packages/f7/c3/ba7c30eb40622f6f44d856fa500a8c0a4c1977b775ab5730b1775223fc56/chdb_core-26.12.0-cp39-abi3-win_amd64.whl", hash = "sha256:9bf1c30e1142c1615dd36f039a52efbff5e819fa300b053f0f4055bd8dde965c", size = 127858117, upload-time = "2026-12-20T23:43:30.244Z" },
 ]
 
