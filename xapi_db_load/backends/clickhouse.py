@@ -85,6 +85,7 @@ class XAPILakeClickhouseAsync(QueueBackend):  # pylint: disable=abstract-method
         DatabaseError, such as a missing table or a column count that doesn't
         match, is not: retrying can't fix it.
         """
+        self.check_stop()
         try:
             if not self.client:
                 await self.set_client()

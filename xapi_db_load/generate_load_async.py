@@ -363,6 +363,7 @@ class EventGenerator(Waiter):  # pylint: disable=abstract-method
         self.setup_actors()
         self.complete_pct = 0.3
         await self.setup_courses()
+        self.check_stop()
         self.setup_course_enrollments()
         # Needs the courses, to enroll learners of the pathway's org.
         self.setup_pathway_enrollments()
@@ -1153,6 +1154,7 @@ class EventGenerator(Waiter):  # pylint: disable=abstract-method
                     f"Creating {course_config_name} courses: {curr_num + 1}/{num_courses}"
                 )
                 await asyncio.sleep(0.01)
+                self.check_stop()
                 course_config_makeup = self.config["course_size_makeup"][
                     course_config_name
                 ]

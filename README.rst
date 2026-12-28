@@ -22,6 +22,12 @@ New! UI mode is available for early testing using:
 
 ``xapi-db-load ui --config_file ...``.
 
+In the Load tab, **Cancel** stops creating new work. Writes already running or
+queued finish before the two start buttons return. This can take time with a
+large queue. Canceling keeps data already written, so check for partial files or
+rows before starting a fresh load. A fresh load does not resume the previous
+one and may duplicate data.
+
 Please add any issues you find here: https://github.com/openedx/xapi-db-load/issues
 
 Data can be generated using the following backends:
