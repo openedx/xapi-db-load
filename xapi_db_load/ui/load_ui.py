@@ -8,7 +8,7 @@ from xapi_db_load.async_app import App
 
 GO_TEXT = "Create Test Data"
 LOAD_TEXT = "Load from Object Storage Only"
-RUNNING_TEXT = "Running"
+CANCEL_TEXT = "Cancel"
 
 
 class LoadDisplay:
@@ -41,11 +41,21 @@ class LoadData(urwid.WidgetWrap):
         )
         self.go_button = urwid.Button(GO_TEXT, self.go_pressed)
         self.load_button = urwid.Button(LOAD_TEXT, self.load_pressed)
+        self.cancel_button = urwid.Button(CANCEL_TEXT, self.cancel_pressed)
+        self.start_buttons = urwid.Pile(
+            [
+                urwid.Padding(self.go_button, width="clip", align="left"),
+                urwid.Padding(self.load_button, width="clip", align="left"),
+            ]
+        )
+        self.actions = urwid.WidgetPlaceholder(self.start_buttons)
+        self.status = urwid.Text("")
+        self.load_task = None
         self.all_widgets = [
             urwid.Padding(self.title, width="clip", align="center"),
             self.summary,
-            urwid.Padding(self.go_button, width="clip", align="left"),
-            urwid.Padding(self.load_button, width="clip", align="left"),
+            self.actions,
+            self.status,
             urwid.Divider("-"),
         ]
         self.to_do_widgets = []
@@ -89,55 +99,58 @@ class LoadData(urwid.WidgetWrap):
         super().__init__(self.widget)
 
     def go_pressed(self, _button):
-        """Handler for the "Create Test Data" button: starts a full data-generation run."""
-        self.app.log("Go pressed")
-        if self.app.runner.running:
-            self.app.log("Already running")
-            return
-
-        self.app.runner.reset_status()
-
-        self.load_button.set_label(RUNNING_TEXT)
-        self.go_button.set_label(RUNNING_TEXT)
-        asyncio.create_task(self.update_status())
-        asyncio.create_task(self.app.runner.run())
+        """Generate test data."""
+        self._start(load_db_only=False)
 
     def load_pressed(self, _button):
-        """Handler for the "Load from Object Storage Only" button."""
-        # TODO: This can be combined with go_pressed using user data
-        self.app.log("Load pressed")
-        if self.app.runner.running:
-            self.app.log("Already running")
+        """Load data from storage."""
+        self._start(load_db_only=True)
+
+    def _start(self, load_db_only):
+        """Claim the controls before scheduling the load."""
+        if self.load_task is not None or self.app.runner.running:
             return
-
         self.app.runner.reset_status()
+        self.status.set_text("")
+        self.actions.original_widget = urwid.Padding(self.cancel_button, width="clip")
+        self.load_task = asyncio.create_task(self._run(load_db_only))
 
-        self.load_button.set_label(RUNNING_TEXT)
-        self.go_button.set_label(RUNNING_TEXT)
-        asyncio.create_task(self.update_status())
-        asyncio.create_task(self.app.runner.run(load_db_only=True))
+    def cancel_pressed(self, _button):
+        """Stop producers without interrupting current or queued writes."""
+        if self.load_task is not None and not self.app.runner.stop_requested:
+            self.app.runner.request_stop()
+            self.actions.original_widget = urwid.Text("Finishing queued writes…")
+
+    async def _run(self, load_db_only):
+        """Restore controls only after the load and its progress updater exit."""
+        refresh = asyncio.create_task(self.update_status())
+        try:
+            await self.app.runner.run(load_db_only)
+            if self.app.runner.stop_requested:
+                self.status.set_text("Load canceled. Partial output may remain.")
+        except Exception:  # pylint: disable=broad-exception-caught
+            self.app.log("Load failed. See the backend logs for details.")
+            self.status.set_text("Load failed. Partial output may remain. Check the logs.")
+        finally:
+            refresh.cancel()
+            await asyncio.gather(refresh, return_exceptions=True)
+            self.load_task = None
+            self.actions.original_widget = self.start_buttons
+            self._refresh_progress()
+            self.app.draw_screen()
+
+    def _refresh_progress(self):
+        """Display the latest progress, including partial results."""
+        runner = self.app.runner
+        for item, task in zip(self.to_do_widgets, runner.test_data_tasks):
+            item.set_completion(task.get_complete())
+        self.overall_progress_bar.set_completion(runner.get_overall_progress())
+        self.overall_time_label.set_text(f"Elapsed time: {runner.get_overall_time()}")
 
     async def update_status(self):
-        """Poll task progress and refresh the progress bars until the run finishes."""
+        """Refresh the progress bars while the run is active."""
         while True:
-            assert len(self.to_do_widgets) == len(self.app.runner.test_data_tasks)
-            for i, item in enumerate(self.to_do_widgets):
-                item.set_completion(self.app.runner.test_data_tasks[i].get_complete())
-
-            self.logger.info("Updating status")
-            self.overall_progress_bar.set_completion(
-                self.app.runner.get_overall_progress()
-            )
-            self.overall_time_label.set_text(
-                f"Elapsed time: {self.app.runner.get_overall_time()}"
-            )
-
-            if self.app.runner.finished:
-                self.go_button.set_label(GO_TEXT)
-                self.load_button.set_label(LOAD_TEXT)
-                self.app.draw_screen()
-                break
-
+            self._refresh_progress()
             self.app.draw_screen()
             await asyncio.sleep(1)
 

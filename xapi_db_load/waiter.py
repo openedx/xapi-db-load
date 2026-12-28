@@ -13,12 +13,17 @@ if TYPE_CHECKING:
     from xapi_db_load.generate_load_async import EventGenerator
 
 
+class StopRequested(Exception):
+    """A producer reached a safe stopping point between batches."""
+
+
 class Waiter:
     """
     Base class for all tasks, handles bookeeping and boilerplate task management.
     """
 
     task_name: str = ""
+    stop_requested = False
 
     def __init__(
         self,
@@ -47,6 +52,7 @@ class Waiter:
 
     def reset(self) -> None:
         """Reset progress counters so the task can be re-run."""
+        self.stop_requested = False
         self.complete_pct = 0.0
         self.total_task_count = 0
         self.completed_task_count = 0
@@ -99,38 +105,36 @@ class Waiter:
         self.finished = True
         self.complete_pct = 1.0
 
-    async def run_task(self) -> Any:
-        """
-        This top level task gets called when generating data and wraps the actual task to be run
-        in a loop that checks if the event generator has completed setup.
+    def request_stop(self) -> None:
+        """Stop producing new work at the next checkpoint."""
+        self.stop_requested = True
 
-        Tasks define their implementation in _run_task, except for EventGenerator which overrides
-        this method instead.
-        """
-        while True:
-            if self.event_generator.setup_complete:
-                rtn = await self._run_task()
-                self.logger.info(f"{self.task_name} complete.")
-                self.finish()
-                return rtn
+    def check_stop(self) -> None:
+        """Allow a current write to finish, but do not start another one."""
+        if self.stop_requested:
+            raise StopRequested
 
-            self.logger.info("Setup not complete? Waiting...")
+    async def _wait_for_setup(self) -> None:
+        """Wait for the generator, which may itself be stopped during setup."""
+        while not self.event_generator.setup_complete:
+            self.check_stop()
             await asyncio.sleep(1)
+        self.check_stop()
+
+    async def run_task(self) -> Any:
+        """Generate data once the event generator is ready."""
+        await self._wait_for_setup()
+        result = await self._run_task()
+        if not self.stop_requested:
+            self.logger.info(f"{self.task_name} complete.")
+            self.finish()
+        return result
 
     async def run_db_load_task(self) -> Any:
-        """
-        This top level task gets called when loading existing data into the database and wraps the
-        actual task to be run. This may not be necessary since the event generator should not need
-        to setup in this case, but is kept for consistency.
-        """
-        while True:
-            # TODO: This is probably not needed, but needs to be tested without the EventGenerator.
-            if self.event_generator.setup_complete:
-                # This line is the only difference from run_task.
-                rtn = await self._run_db_load_task()
-                self.logger.info(f"{self.task_name} database load complete.")
-                self.finish()
-                return rtn
-
-            self.logger.info("Setup not complete? Waiting...")
-            await asyncio.sleep(1)
+        """Load existing data once the event generator is ready."""
+        await self._wait_for_setup()
+        result = await self._run_db_load_task()
+        if not self.stop_requested:
+            self.logger.info(f"{self.task_name} database load complete.")
+            self.finish()
+        return result

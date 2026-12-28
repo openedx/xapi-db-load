@@ -217,6 +217,8 @@ class XAPILakeCHDBAsync(QueueBackend):  # pylint: disable=abstract-method
             Prefix=urljoin(self.s3_prefix, self.s3_load_prefix),
             StartAfter=start_after,
         ):
+            await asyncio.sleep(0)
+            self.check_stop()
             for content in page.get("Contents", ()):
                 # Keep track of how many tasks we will need to run
                 total_files += 1
@@ -238,6 +240,8 @@ class XAPILakeCHDBAsync(QueueBackend):  # pylint: disable=abstract-method
             Prefix=urljoin(self.s3_prefix, self.s3_load_prefix),
             StartAfter=start_after,
         ):
+            await asyncio.sleep(0)
+            self.check_stop()
             for content in page.get("Contents", ()):
                 curr += 1
                 k = content["Key"].removeprefix(self.s3_prefix)
@@ -254,6 +258,7 @@ class XAPILakeCHDBAsync(QueueBackend):  # pylint: disable=abstract-method
         """
         Write the given list of data to S3 using CHDB to create, partition, and compress the files.
         """
+        self.check_stop()
         # We need to urljoin here because if there are double slashes ClickHouse won't load.
         full_file = urljoin(f"{self.s3_source_location}", f"{filename}.native.lz4")
 
@@ -1400,9 +1405,12 @@ class LoadFromS3(XAPILakeCHDBAsync):
         """
         Other tasks call this to add a job to the queue
         """
+        if self.stop_requested:
+            return
         self.update_total_task_count(increment_by=1)
         self.logger.debug(f"Adding DB load job {self.total_task_count}")
-        await self.queue.put(
+        # This queue is unbounded. Do not yield between the stop check and admission.
+        self.queue.put_nowait(
             {
                 "job_id": self.total_task_count,
                 "schema": schema,

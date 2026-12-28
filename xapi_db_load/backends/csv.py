@@ -113,8 +113,8 @@ class XAPILakeCSVAsync(BaseClickhouseBackend):
             yield csv.writer(file_handle)
         finally:
             file_handle.close()
-            if self.load_from_s3_after:
-                await self._run_db_load_task()
+        if self.load_from_s3_after and not self.stop_requested:
+            await self._run_db_load_task()
 
     async def _run_db_load_task(self):
         """
@@ -181,6 +181,7 @@ class WriteCSVXAPIEvents(XAPILakeCSVAsync):
                     # This task can be very long running and prevent other tasks from
                     # running, so we sleep a bit to let other tasks run.
                     await asyncio.sleep(0.01)
+                    self.check_stop()
 
                 for v in self.event_generator.get_batch_events():
                     xapi_csv_writer.writerow(
@@ -710,6 +711,7 @@ class WriteCSVProfiles(XAPILakeCSVAsync):
                     # This task can be very long running and prevent other tasks from
                     # running, so we sleep a bit to let other tasks run.
                     await asyncio.sleep(0.01)
+                    self.check_stop()
                 for actor in actors:
                     dump_id = str(uuid.uuid4())
                     dump_time = datetime.now(UTC)

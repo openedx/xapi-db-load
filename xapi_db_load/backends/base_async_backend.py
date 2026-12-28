@@ -240,6 +240,19 @@ class QueueBackend(BaseClickhouseBackend):
         # sit in memory for a long time. _batch_worker will block on inserting new tasks to the
         # queue until there is more room.
         self.queue = asyncio.Queue(maxsize=20)
+        self._producer = None
+        self.error_count = 0
+
+    def request_stop(self):
+        """Interrupt even a producer blocked on a full queue, never its workers."""
+        super().request_stop()
+        if self._producer is not None:
+            self._producer.cancel()
+
+    def check_stop(self):
+        """Queued writes must finish even if the producer has already stopped."""
+        if self._producer is None and self.queue.empty():
+            super().check_stop()
 
     @abstractmethod
     async def _populate_queue(self):
@@ -275,52 +288,31 @@ class QueueBackend(BaseClickhouseBackend):
             try:
                 await self._process_queue_item(worker_id, batch_id, batch)
             except Exception as e:  # pylint: disable=broad-exception-caught
+                self.error_count += 1
                 self.logger.error(
                     f"   {self.task_name} worker {worker_id} found an error in batch {batch_id}.",
                     exc_info=e,
                 )
-
-            self.queue.task_done()
+            finally:
+                self.queue.task_done()
 
     async def _run_task(self):
-        """
-        Feed the queue to keep the batches running.
-        """
-        # Create worker tasks to process the queue
-        tasks = []
-
-        # Create the worker tasks, we track them so that we can cancel them when we're done
-        # adding batch ids and the queue is empty.
-        tasks = []
-        for i in range(self.config["num_workers"]):
-            self.logger.info(f"Starting {self.task_name} worker {i}")
-            tasks.append(asyncio.create_task(self._batch_worker(i)))
-
-        # Subclasses override this to populate the queue with their data. The contents of the
-        # queue can be very different so we don't try to define a common interface.
-        await self._populate_queue()
-
-        # The queue has been populated, now we wait for it to empty
-        while self.queue.qsize() > 0:
-            await asyncio.sleep(5)
-            self.logger.info(
-                f"Waiting for {self.task_name} queue to empty. Size is: {self.queue.qsize()}"
-            )
-
-        # Block until the last batch is marked as complete
-        await self.queue.join()
-
-        # This breaks the worker threads out of their "while True" loops.
-        self.logger.info(f"{self.task_name} cancelling workers")
-        for t in tasks:
-            t.cancel()
-
-        # Wait for all of the worker threads to return from the cancel()
-        # TODO: We should do some bookkeeping here to report how many batches each worker
-        # completed, and save off exceptions to report. This call actually returns a list of
-        # return codes from the workers which we currently ignore since they're all None.
-        await asyncio.gather(*tasks, return_exceptions=True)
-        self.logger.info(f" {self.task_name} all workers done")
-
-        # Force completion to 100%, we're done.
-        self.complete_pct = 1.0
+        """Stop admission before draining the queue and joining all workers."""
+        workers = [
+            asyncio.create_task(self._batch_worker(i))
+            for i in range(self.config["num_workers"])
+        ]
+        try:
+            if not self.stop_requested:
+                self._producer = asyncio.create_task(self._populate_queue())
+                try:
+                    await self._producer
+                except asyncio.CancelledError:
+                    if not self.stop_requested:
+                        raise
+        finally:
+            await self.queue.join()
+            self._producer = None
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
